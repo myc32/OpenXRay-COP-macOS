@@ -1,0 +1,1635 @@
+diff --git a/src/xrSound/SoundRender_CoreA.cpp b/src/xrSound/SoundRender_CoreA.cpp
+index 3ada373ac8a26deb740dfe0d0ff2ec41e6da37e6..f27c0c5873042715d75262b26dff764942803f19 100644
+--- a/src/xrSound/SoundRender_CoreA.cpp
++++ b/src/xrSound/SoundRender_CoreA.cpp
+@@ -74,6 +74,12 @@ void CSoundRender_CoreA::_initialize()
+     // Set active context
+     AC_CHK(alcMakeContextCurrent(pContext));
+ 
++#ifdef DEBUG
++    Msg("~ OPENAL_CONTEXT_INIT thread=%llu current_context=%p initial_context=%p trace=%u",
++        OpenALDiagnosticThreadId(), static_cast<void*>(alcGetCurrentContext()), static_cast<void*>(pContext),
++        static_cast<unsigned>(OpenALDiagnosticTraceEnabled()));
++#endif
++
+     // initialize listener
+     A_CHK(alListener3f(AL_POSITION, 0.f, 0.f, 0.f));
+     A_CHK(alListener3f(AL_VELOCITY, 0.f, 0.f, 0.f));
+@@ -119,6 +125,18 @@ void CSoundRender_CoreA::_initialize()
+     }
+ }
+ 
++#ifdef DEBUG
++void CSoundRender_CoreA::diagnostic_dump_targets(ALuint buffer) const
++{
++    Msg("! OPENAL_TARGET_SNAPSHOT_BEGIN buffer=%u count=%zu thread=%llu current_context=%p initial_context=%p",
++        buffer, s_targets.size(), OpenALDiagnosticThreadId(), static_cast<void*>(alcGetCurrentContext()),
++        static_cast<void*>(pContext));
++    for (size_t i = 0; i < s_targets.size(); ++i)
++        static_cast<const CSoundRender_TargetA*>(s_targets[i])->diagnostic_dump(i, buffer);
++    Msg("! OPENAL_TARGET_SNAPSHOT_END buffer=%u", buffer);
++}
++#endif
++
+ void CSoundRender_CoreA::set_master_volume(float f)
+ {
+     if (bPresent)
+diff --git a/src/xrSound/SoundRender_CoreA.h b/src/xrSound/SoundRender_CoreA.h
+index 7dc9c9e1e5050c22d9a22376ccb4d82838e81893..30c1b82bfd8b103c62cbeccd85835cf830163f46 100644
+--- a/src/xrSound/SoundRender_CoreA.h
++++ b/src/xrSound/SoundRender_CoreA.h
+@@ -9,6 +9,22 @@
+ #include <alext.h>
+ #endif
+ 
++#ifdef DEBUG
++#include <functional>
++#include <thread>
++
++inline unsigned long long OpenALDiagnosticThreadId()
++{
++    return static_cast<unsigned long long>(std::hash<std::thread::id>{}(std::this_thread::get_id()));
++}
++
++inline bool OpenALDiagnosticTraceEnabled()
++{
++    static const bool enabled = strstr(Core.Params, "-openal_trace") != nullptr;
++    return enabled;
++}
++#endif
++
+ #ifndef AL_EXT_float32
+ #define AL_EXT_float32 1
+ #define AL_FORMAT_MONO_FLOAT32                   0x10010
+@@ -71,4 +87,8 @@ public:
+ 
+     void set_master_volume(float f) override;
+ 
++#ifdef DEBUG
++    ALCcontext* diagnostic_initial_context() const { return pContext; }
++    void diagnostic_dump_targets(ALuint buffer) const;
++#endif
+ };
+diff --git a/src/xrSound/SoundRender_TargetA.cpp b/src/xrSound/SoundRender_TargetA.cpp
+index bede4062f0489ab7c1062ace49f0eb6216d75672..557e5fb9415f7378babb1f2d03c7edbbbd2a54a3 100644
+--- a/src/xrSound/SoundRender_TargetA.cpp
++++ b/src/xrSound/SoundRender_TargetA.cpp
+@@ -4,6 +4,78 @@
+ #include "SoundRender_Emitter.h"
+ #include "SoundRender_Source.h"
+ 
++#ifdef DEBUG
++#include <atomic>
++
++namespace
++{
++std::atomic<unsigned long long> diagnosticSequence{0};
++std::atomic<unsigned long long> diagnosticOperation{0};
++
++unsigned long long diagnostic_begin()
++{
++    return diagnosticOperation.fetch_add(1, std::memory_order_relaxed) + 1;
++}
++
++void diagnostic_trace(const char* operation, const char* phase, unsigned long long id,
++    const void* target, ALuint source, ALsizei count, const ALuint* buffers, ALenum error)
++{
++    if (!OpenALDiagnosticTraceEnabled() && error == AL_NO_ERROR)
++        return;
++    const auto sequence = diagnosticSequence.fetch_add(1, std::memory_order_relaxed) + 1;
++    const auto* core = static_cast<const CSoundRender_CoreA*>(SoundRender);
++    Msg("~ OPENAL_OP seq=%llu id=%llu phase=%s op=%s target=%p source=%u count=%d buffers=[%u,%u,%u,%u] thread=%llu current_context=%p initial_context=%p error=0x%x",
++        sequence, id, phase, operation, target, source, count,
++        count > 0 && buffers ? buffers[0] : 0, count > 1 && buffers ? buffers[1] : 0,
++        count > 2 && buffers ? buffers[2] : 0, count > 3 && buffers ? buffers[3] : 0,
++        OpenALDiagnosticThreadId(), static_cast<void*>(alcGetCurrentContext()),
++        static_cast<void*>(core->diagnostic_initial_context()), error);
++}
++
++void diagnostic_queue(const void* target, ALuint source, ALsizei count, const ALuint* buffers)
++{
++    alGetError();
++    const auto id = diagnostic_begin();
++    diagnostic_trace("queue", "begin", id, target, source, count, buffers, AL_NO_ERROR);
++    alSourceQueueBuffers(source, count, buffers);
++    const ALenum error = alGetError();
++    diagnostic_trace("queue", "end", id, target, source, count, buffers, error);
++    VERIFY2(error == AL_NO_ERROR, (pcstr)alGetString(error));
++}
++
++void diagnostic_unqueue(const void* target, ALuint source, ALsizei count, ALuint* buffers)
++{
++    alGetError();
++    const auto id = diagnostic_begin();
++    diagnostic_trace("unqueue", "begin", id, target, source, count, nullptr, AL_NO_ERROR);
++    alSourceUnqueueBuffers(source, count, buffers);
++    const ALenum error = alGetError();
++    diagnostic_trace("unqueue", "end", id, target, source, count, error == AL_NO_ERROR ? buffers : nullptr, error);
++    VERIFY2(error == AL_NO_ERROR, (pcstr)alGetString(error));
++}
++
++void diagnostic_detach(const void* target, ALuint source)
++{
++    alGetError();
++    const ALuint buffer = 0;
++    const auto id = diagnostic_begin();
++    diagnostic_trace("detach", "begin", id, target, source, 1, &buffer, AL_NO_ERROR);
++    alSourcei(source, AL_BUFFER, 0);
++    const ALenum error = alGetError();
++    diagnostic_trace("detach", "end", id, target, source, 1, &buffer, error);
++    VERIFY2(error == AL_NO_ERROR, (pcstr)alGetString(error));
++}
++}
++
++#define SOUND_QUEUE(source, count, buffers) diagnostic_queue(this, source, count, buffers)
++#define SOUND_UNQUEUE(source, count, buffers) diagnostic_unqueue(this, source, count, buffers)
++#define SOUND_DETACH(source) diagnostic_detach(this, source)
++#else
++#define SOUND_QUEUE(source, count, buffers) A_CHK(alSourceQueueBuffers(source, count, buffers))
++#define SOUND_UNQUEUE(source, count, buffers) A_CHK(alSourceUnqueueBuffers(source, count, buffers))
++#define SOUND_DETACH(source) A_CHK(alSourcei(source, AL_BUFFER, 0))
++#endif
++
+ CSoundRender_TargetA::CSoundRender_TargetA()
+ {
+ }
+@@ -15,6 +87,10 @@ bool CSoundRender_TargetA::_initialize()
+     const ALenum error = alGetError();
+     if (AL_NO_ERROR == error)
+     {
++#ifdef DEBUG
++        diagnostic_trace("create_target", "end", diagnostic_begin(), this, pSource,
++            sdef_target_count_submit, pBuffers, error);
++#endif
+         A_CHK(alSourcei(pSource, AL_LOOPING, AL_FALSE));
+         A_CHK(alSourcef(pSource, AL_MIN_GAIN, 0.f));
+         A_CHK(alSourcef(pSource, AL_MAX_GAIN, 1.f));
+@@ -28,6 +104,10 @@ bool CSoundRender_TargetA::_initialize()
+ 
+ void CSoundRender_TargetA::_destroy()
+ {
++#ifdef DEBUG
++    diagnostic_trace("destroy_target", "begin", diagnostic_begin(), this, pSource,
++        sdef_target_count_submit, pBuffers, AL_NO_ERROR);
++#endif
+     // clean up target
+     if (alIsSource(pSource))
+         alDeleteSources(1, &pSource);
+@@ -61,7 +141,7 @@ void CSoundRender_TargetA::render()
+ 
+     submit_all_buffers();
+ 
+-    A_CHK(alSourceQueueBuffers(pSource, sdef_target_count_submit, pBuffers));
++    SOUND_QUEUE(pSource, sdef_target_count_submit, pBuffers);
+     A_CHK(alSourcePlay(pSource));
+ }
+ 
+@@ -70,7 +150,7 @@ void CSoundRender_TargetA::stop()
+     if (rendering)
+     {
+         A_CHK(alSourceStop(pSource));
+-        A_CHK(alSourcei(pSource, AL_BUFFER, 0));
++        SOUND_DETACH(pSource);
+         A_CHK(alSourcei(pSource, AL_SOURCE_RELATIVE, TRUE));
+     }
+     inherited::stop();
+@@ -81,11 +161,11 @@ void CSoundRender_TargetA::rewind()
+     inherited::rewind();
+ 
+     A_CHK(alSourceStop(pSource));
+-    A_CHK(alSourcei(pSource, AL_BUFFER, 0));
++    SOUND_DETACH(pSource);
+ 
+     submit_all_buffers();
+ 
+-    A_CHK(alSourceQueueBuffers(pSource, sdef_target_count_submit, pBuffers));
++    SOUND_QUEUE(pSource, sdef_target_count_submit, pBuffers);
+     A_CHK(alSourcePlay(pSource));
+ }
+ 
+@@ -108,11 +188,11 @@ void CSoundRender_TargetA::update()
+     while (processed > 0)
+     {
+         ALuint BufferID;
+-        A_CHK(alSourceUnqueueBuffers(pSource, 1, &BufferID));
++        SOUND_UNQUEUE(pSource, 1, &BufferID);
+ 
+         submit_buffer(BufferID);
+ 
+-        A_CHK(alSourceQueueBuffers(pSource, 1, &BufferID));
++        SOUND_QUEUE(pSource, 1, &BufferID);
+         processed--;
+         if ((error = alGetError()) != AL_NO_ERROR)
+         {
+@@ -179,8 +259,61 @@ void CSoundRender_TargetA::submit_buffer(ALuint BufferID) const
+ {
+     R_ASSERT1_CURE(m_pEmitter, { return; });
+     const auto [data, dataSize] = m_pEmitter->obtain_block();
++#ifdef DEBUG
++    alGetError();
++    const auto uploadId = diagnostic_begin();
++    diagnostic_trace("upload", "begin", uploadId, this, pSource, 1, &BufferID, AL_NO_ERROR);
++    alBufferData(BufferID, dataFormat, data, static_cast<ALsizei>(dataSize), sampleRate);
++    const ALenum uploadError = alGetError();
++    diagnostic_trace("upload", "end", uploadId, this, pSource, 1, &BufferID, uploadError);
++    if (uploadError != AL_NO_ERROR)
++    {
++        ALint sourceState = 0;
++        ALint queuedBuffers = 0;
++        ALint processedBuffers = 0;
++        ALint attachedBuffer = 0;
++        const ALboolean bufferExists = alIsBuffer(BufferID);
++        alGetSourcei(pSource, AL_SOURCE_STATE, &sourceState);
++        alGetSourcei(pSource, AL_BUFFERS_QUEUED, &queuedBuffers);
++        alGetSourcei(pSource, AL_BUFFERS_PROCESSED, &processedBuffers);
++        alGetSourcei(pSource, AL_BUFFER, &attachedBuffer);
++        const ALenum diagnosticError = alGetError();
++
++        Msg("! OPENAL_BUFFER_UPLOAD_FAILED context=%p target=%p emitter=%p sound=%s source=%u buffer=%u buffer_exists=%u source_state=%d queued=%d processed=%d attached_buffer=%d format=%d sample_rate=%d bytes=%zu upload_error=0x%x diagnostic_error=0x%x",
++            static_cast<void*>(alcGetCurrentContext()), static_cast<const void*>(this), static_cast<const void*>(m_pEmitter),
++            m_pEmitter->source()->file_name(), pSource, BufferID, static_cast<unsigned>(bufferExists), sourceState,
++            queuedBuffers, processedBuffers, attachedBuffer, dataFormat, sampleRate, dataSize, uploadError, diagnosticError);
++        static_cast<const CSoundRender_CoreA*>(SoundRender)->diagnostic_dump_targets(BufferID);
++        VERIFY2(uploadError == AL_NO_ERROR, (pcstr)alGetString(uploadError));
++    }
++#else
+     A_CHK(alBufferData(BufferID, dataFormat, data, static_cast<ALsizei>(dataSize), sampleRate));
++#endif
++}
++
++#ifdef DEBUG
++void CSoundRender_TargetA::diagnostic_dump(size_t index, ALuint buffer) const
++{
++    ALint state = 0, queued = 0, sourceType = 0, attached = 0;
++    alGetError();
++    alGetSourcei(pSource, AL_SOURCE_STATE, &state);
++    const ALenum stateError = alGetError();
++    alGetSourcei(pSource, AL_BUFFERS_QUEUED, &queued);
++    const ALenum queueError = alGetError();
++    alGetSourcei(pSource, AL_SOURCE_TYPE, &sourceType);
++    const ALenum typeError = alGetError();
++    alGetSourcei(pSource, AL_BUFFER, &attached);
++    const ALenum bufferError = alGetError();
++    const bool match = std::find(std::begin(pBuffers), std::end(pBuffers), buffer) != std::end(pBuffers);
++    Msg("! OPENAL_TARGET index=%zu target=%p source=%u buffers=[%u,%u,%u,%u] failing_buffer=%u array_match=%u state=0x%x state_error=0x%x queued=%d queue_error=0x%x source_type=0x%x type_error=0x%x al_buffer=%d buffer_error=0x%x static_attached=%u thread=%llu current_context=%p initial_context=%p",
++        index, static_cast<const void*>(this), pSource, pBuffers[0], pBuffers[1], pBuffers[2], pBuffers[3],
++        buffer, static_cast<unsigned>(match), state, stateError, queued, queueError, sourceType, typeError,
++        attached, bufferError, static_cast<unsigned>(typeError == AL_NO_ERROR && bufferError == AL_NO_ERROR &&
++            sourceType == AL_STATIC && attached != 0),
++        OpenALDiagnosticThreadId(), static_cast<void*>(alcGetCurrentContext()),
++        static_cast<void*>(static_cast<const CSoundRender_CoreA*>(SoundRender)->diagnostic_initial_context()));
+ }
++#endif
+ 
+ void CSoundRender_TargetA::submit_all_buffers() const
+ {
+diff --git a/src/xrSound/SoundRender_TargetA.h b/src/xrSound/SoundRender_TargetA.h
+index 43be7fe61c708f4632ce2b9b5135a00991861ecd..3deffa3db300e87bb57fa288c7e4c957c503677c 100644
+--- a/src/xrSound/SoundRender_TargetA.h
++++ b/src/xrSound/SoundRender_TargetA.h
+@@ -32,4 +32,8 @@ public:
+     void stop() override;
+     void update() override;
+     void fill_parameters() override;
++
++#ifdef DEBUG
++    void diagnostic_dump(size_t index, ALuint buffer) const;
++#endif
+ };
+diff --git a/src/xrUICore/Cursor/UICursor.cpp b/src/xrUICore/Cursor/UICursor.cpp
+index 6c5cf5c863de6031696978c38e9d9f6955db996c..583689d8a0fea503e7329e3bae0c7cd56e6a465d 100644
+--- a/src/xrUICore/Cursor/UICursor.cpp
++++ b/src/xrUICore/Cursor/UICursor.cpp
+@@ -23,10 +23,15 @@ void CUICursor::InitInternal()
+     OnDeviceReset();
+ }
+ 
+-void CUICursor::OnDeviceReset()
++static void UpdateWindowCorrection(Fvector2& correction)
+ {
+     correction.x = UI_BASE_WIDTH  / (float)Device.m_rcWindowClient.w;
+     correction.y = UI_BASE_HEIGHT / (float)Device.m_rcWindowClient.h;
++}
++
++void CUICursor::OnDeviceReset()
++{
++    UpdateWindowCorrection(correction);
+ 
+     SDL_Rect display;
+     if (0 == SDL_GetDisplayBounds(0, &display))
+@@ -89,6 +94,10 @@ void CUICursor::OnRender()
+ 
+ void CUICursor::SetUICursorPosition(Fvector2 pos)
+ {
++#if defined(XR_PLATFORM_APPLE)
++    if (Device.m_rcWindowClient.w > 0 && Device.m_rcWindowClient.h > 0)
++        UpdateWindowCorrection(correction);
++#endif
+     vPos = pos;
+     Ivector2 p;
+     p.x = iFloor(vPos.x / correction.x);
+@@ -98,6 +107,10 @@ void CUICursor::SetUICursorPosition(Fvector2 pos)
+ 
+ void CUICursor::UpdateCursorPosition(Fvector2 pos)
+ {
++#if defined(XR_PLATFORM_APPLE)
++    if (Device.m_rcWindowClient.w > 0 && Device.m_rcWindowClient.h > 0)
++        UpdateWindowCorrection(correction);
++#endif
+     vPrevPos = vPos;
+     if (pInput->IsExclusiveMode() || !m_bound_to_system_cursor)
+     {
+diff --git a/tools/openxray_auto_monitor.py b/tools/openxray_auto_monitor.py
+new file mode 100644
+--- /dev/null
++++ b/tools/openxray_auto_monitor.py
+@@ -0,0 +1,1090 @@
++#!/usr/bin/env python3
++"""Launch OpenXRay under LLDB and preserve diagnostics on crashes or stalls.
++
++XRAY_RUNTIME, XRAY_OVERLAY_APPDATA, XRAY_EXECUTABLE, XRAY_DIAGNOSTICS_DIR and
++XRAY_ORIGINAL_GAME_DIR override the corresponding default paths. Additional
++protected directories can be supplied in XRAY_PROTECTED_DIRS, separated by
++the platform path separator.
++"""
++
++import errno
++import fcntl
++import filecmp
++import json
++import os
++import re
++import shlex
++import shutil
++import subprocess
++import sys
++import time
++import traceback
++from contextlib import contextmanager
++from datetime import datetime
++from pathlib import Path
++from typing import Any, Dict, List, Optional
++
++
++PROJECT_ROOT = Path(__file__).resolve().parent.parent
++RUNTIME = Path(os.environ.get("XRAY_RUNTIME", PROJECT_ROOT.parent / "OpenXRay-COP-Runtime")).expanduser().resolve()
++OVERLAY_APPDATA = Path(os.environ.get("XRAY_OVERLAY_APPDATA", Path.home() / "XRAY_COP/_appdata_")).expanduser().resolve()
++EXECUTABLE = Path(os.environ.get("XRAY_EXECUTABLE", PROJECT_ROOT / "bin/arm64/Debug/xr_3da")).expanduser().resolve()
++DEFAULT_ORIGINAL_GAME_DIR = (PROJECT_ROOT.parent / "ST-COP").resolve()
++ORIGINAL_GAME_DIR = Path(os.environ.get("XRAY_ORIGINAL_GAME_DIR", DEFAULT_ORIGINAL_GAME_DIR)).expanduser().resolve()
++EXTRA_PROTECTED_DIRS = tuple(
++    Path(path).expanduser().resolve()
++    for path in os.environ.get("XRAY_PROTECTED_DIRS", "").split(os.pathsep)
++    if path
++)
++ARGUMENTS = [
++    "-fsltx",
++    "fsgame.ltx",
++    "-overlaypath",
++    str(OVERLAY_APPDATA),
++    "-unique_logs",
++]
++FREEZE_TIMEOUT = 6
++STARTUP_GRACE = 30
++FATAL_LOG_RE = re.compile(
++    r"\*\*\*FATAL\*\*\*|assertion failed|verify failed|fatal error|application crashed",
++    re.IGNORECASE,
++)
++
++
++def atomic_json(path, value):
++    temporary = path.with_name(path.name + ".tmp")
++    temporary.write_text(json.dumps(value, indent=2) + "\n", encoding="utf-8")
++    os.replace(str(temporary), str(path))
++
++
++def read_json(path) -> Dict[str, Any]:
++    try:
++        data = json.loads(path.read_text(encoding="utf-8"))
++    except json.JSONDecodeError as error:
++        raise ValueError("Invalid JSON in {}: {}".format(path, error)) from error
++    if not isinstance(data, dict):
++        raise ValueError("Expected a JSON object in {}".format(path))
++    return data
++
++
++def read_state(path, *, missing_ok=False) -> Dict[str, Any]:
++    try:
++        state = read_json(path)
++    except FileNotFoundError:
++        if missing_ok:
++            return {}
++        raise
++    if not isinstance(state.get("event"), str) or not state["event"]:
++        raise ValueError("Invalid state event in {}".format(path))
++    if "pid" in state and (type(state["pid"]) is not int or state["pid"] <= 0):
++        raise ValueError("Invalid state PID in {}".format(path))
++    if "exit_status" in state and state["exit_status"] is not None and type(state["exit_status"]) is not int:
++        raise ValueError("Invalid state exit status in {}".format(path))
++    if "updated_at" in state and type(state["updated_at"]) not in (int, float):
++        raise ValueError("Invalid state timestamp in {}".format(path))
++    return state
++
++
++@contextmanager
++def lock_game_directories(paths):
++    descriptors = []
++    try:
++        for path in sorted({Path(item).resolve() for item in paths}):
++            descriptor = os.open(str(path), os.O_RDONLY)
++            try:
++                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
++            except OSError as error:
++                os.close(descriptor)
++                if error.errno in (errno.EACCES, errno.EAGAIN):
++                    raise RuntimeError("Another OpenXRay monitor is using {}".format(path)) from error
++                raise
++            descriptors.append(descriptor)
++        yield tuple(descriptors)
++    finally:
++        for descriptor in reversed(descriptors):
++            os.close(descriptor)
++
++
++def log_message(log_path, message):
++    stamp = datetime.now().astimezone().isoformat(timespec="seconds")
++    line = "[{}] {}\n".format(stamp, message)
++    print(line, end="", flush=True)
++    with log_path.open("a", encoding="utf-8") as stream:
++        stream.write(line)
++
++
++def available_path(path):
++    candidate = path
++    index = 1
++    while candidate.exists():
++        candidate = path.with_name("{}_{}{}".format(path.stem, index, path.suffix))
++        index += 1
++    return candidate
++
++
++def copy_preserving_history(source, target):
++    candidate = target
++    index = 1
++    while True:
++        try:
++            with source.open("rb") as src, candidate.open("xb") as dst:
++                shutil.copyfileobj(src, dst)
++            shutil.copystat(str(source), str(candidate))
++            return candidate
++        except FileExistsError:
++            if not candidate.is_symlink() and candidate.is_file() and filecmp.cmp(str(source), str(candidate), shallow=False):
++                return candidate
++            candidate = target.with_name("{}_{}{}".format(target.stem, index, target.suffix))
++            index += 1
++
++
++def copy_engine_logs(config):
++    source = Path(config["log_dir"])
++    destination = Path(config["diagnostics"]) / "engine_logs"
++    destination.mkdir(parents=True, exist_ok=True)
++    copied = []
++    started = config["started_at"] - 2
++    if source.is_dir():
++        for item in source.iterdir():
++            if not item.is_file():
++                continue
++            if not (item.name.startswith("openxray_") or item.name.endswith("_lua.log")):
++                continue
++            if item.stat().st_mtime < started:
++                continue
++            target = copy_preserving_history(item, destination / item.name)
++            copied.append(str(target))
++    return copied
++
++
++def preserve_previous_lua_logs(config):
++    source = Path(config["log_dir"])
++    destination = Path(config["diagnostics"]) / "lua_before_launch"
++    destination.mkdir(parents=True, exist_ok=True)
++    if not source.is_dir():
++        return
++    for item in source.iterdir():
++        if item.is_file() and item.name.endswith("_lua.log"):
++            shutil.copy2(str(item), str(destination / item.name))
++
++
++def preserve_crash_reports(config, wait_seconds=0):
++    destination = Path(config["diagnostics"]) / "macOS_crash_reports"
++    destination.mkdir(parents=True, exist_ok=True)
++    deadline = time.monotonic() + wait_seconds
++    found = []
++    while True:
++        for folder in (
++            Path.home() / "Library/Logs/DiagnosticReports",
++            Path("/Library/Logs/DiagnosticReports"),
++        ):
++            if not folder.is_dir():
++                continue
++            for item in folder.glob("xr_3da-*"):
++                if item.is_file() and item.stat().st_mtime >= config["started_at"] - 2:
++                    target = copy_preserving_history(item, destination / item.name)
++                    if str(target) not in found:
++                        found.append(str(target))
++        if found or time.monotonic() >= deadline:
++            break
++        time.sleep(0.5)
++    if not found:
++        marker = available_path(destination / "no_new_crash_report.txt")
++        with marker.open("x", encoding="utf-8") as stream:
++            stream.write("No new xr_3da crash report was present when diagnostics were collected.\n")
++    return found
++
++
++def notify(title, message, config):
++    script = (
++        'display notification "{}" with title "{}"'
++        .format(message.replace("\\", "\\\\").replace('"', '\\"'),
++                title.replace("\\", "\\\\").replace('"', '\\"'))
++    )
++    try:
++        result = subprocess.run(
++            ["/usr/bin/osascript", "-e", script],
++            stdout=subprocess.PIPE,
++            stderr=subprocess.STDOUT,
++            text=True,
++            check=False,
++            timeout=5,
++        )
++        if result.returncode == 0:
++            return
++        error = result.stdout or "osascript exited with status {}".format(result.returncode)
++    except (OSError, subprocess.TimeoutExpired) as exception:
++        error = str(exception)
++    with (Path(config["diagnostics"]) / "notification_errors.log").open(
++        "a", encoding="utf-8"
++    ) as stream:
++        stream.write("{}: {}\n".format(title, error))
++
++
++def process_metrics(pid, config):
++    result = subprocess.run(
++        ["/bin/ps", "-p", str(pid), "-o", "state=,time="],
++        text=True,
++        stdout=subprocess.PIPE,
++        stderr=subprocess.DEVNULL,
++        check=False,
++        timeout=3,
++    )
++    parts = result.stdout.split()
++    if not parts:
++        return None
++    state = parts[0]
++    cpu_text = parts[-1]
++    numbers = cpu_text.split(":")
++    try:
++        cpu = float(numbers[-1])
++        for number in reversed(numbers[:-1]):
++            cpu = float(number) * 60 + cpu
++    except ValueError:
++        cpu = 0.0
++    progress = [Path(config["stdout_log"]), Path(config["stderr_log"])]
++    log_dir = Path(config["log_dir"])
++    if log_dir.is_dir():
++        progress.extend(
++            item for item in log_dir.iterdir()
++            if item.is_file()
++            and (item.name.startswith("openxray_") or item.name.endswith("_lua.log"))
++        )
++    signature = []
++    for item in progress:
++        try:
++            stat = item.stat()
++            signature.append((str(item), stat.st_size, stat.st_mtime_ns))
++        except OSError:
++            continue
++    return state, cpu, tuple(signature)
++
++
++def sample_suggests_idle(sample_path):
++    try:
++        lines = sample_path.read_text(encoding="utf-8", errors="replace").splitlines()
++    except OSError:
++        return False
++    thread_lines = [
++        index for index, line in enumerate(lines)
++        if "Thread_" in line and "com.apple.main-thread" in line
++    ]
++    if not thread_lines:
++        return False
++    frames = []
++    for line in lines[thread_lines[0] + 1:]:
++        if not line.strip() or "Thread_" in line:
++            break
++        match = re.match(r"\s*\d+\s+(.+)", line)
++        if match:
++            frame = match.group(1).split(" (in ", 1)[0].split(" + ", 1)[0].strip()
++            if frame:
++                frames.append(frame)
++    if not frames:
++        return False
++    likely_idle_frames = {
++        "mach_msg2_trap", "mach_msg_trap", "__semwait_signal", "nanosleep",
++        "semaphore_wait_trap", "kevent", "select", "poll",
++    }
++    return frames[-1] in likely_idle_frames
++
++
++def diagnostic_target_matches(pid, config, log_path):
++    try:
++        result = subprocess.run(
++            ["/bin/ps", "-p", str(pid), "-o", "command="],
++            stdout=subprocess.PIPE,
++            stderr=subprocess.STDOUT,
++            text=True,
++            check=False,
++            timeout=3,
++        )
++    except (OSError, subprocess.TimeoutExpired) as error:
++        log_path.write_text("Could not verify process identity: {}\n".format(error), encoding="utf-8")
++        return False
++    command = result.stdout.strip()
++    executable = config["executable"]
++    if result.returncode != 0 or not (command == executable or command.startswith(executable + " ")):
++        log_path.write_text("Skipped sampling: PID {} no longer matches the configured executable.\n".format(pid), encoding="utf-8")
++        return False
++    return True
++
++
++def run_sample(pid, config, label):
++    diagnostics = Path(config["diagnostics"])
++    sample_path = diagnostics / "{}_sample.txt".format(label)
++    sample_tool = shutil.which("sample")
++    likely_idle = False
++    if sample_tool:
++        if not diagnostic_target_matches(pid, config, diagnostics / "{}_sample_command.log".format(label)):
++            return False
++        try:
++            result = subprocess.run(
++                [sample_tool, str(pid), "2", "50", "-file", str(sample_path)],
++                stdout=subprocess.PIPE,
++                stderr=subprocess.STDOUT,
++                text=True,
++                check=False,
++                timeout=12,
++            )
++            likely_idle = sample_suggests_idle(sample_path)
++            (diagnostics / "{}_sample_command.log".format(label)).write_text(
++                "sample exited with status {}\n{}".format(result.returncode, result.stdout),
++                encoding="utf-8",
++            )
++        except (OSError, subprocess.TimeoutExpired) as error:
++            (diagnostics / "{}_sample_command.log".format(label)).write_text(
++                "sample failed: {}\n".format(error), encoding="utf-8"
++            )
++    else:
++        (diagnostics / "{}_sample_command.log".format(label)).write_text(
++            "sample was not found in PATH.\n", encoding="utf-8"
++        )
++    return likely_idle
++
++
++def run_spindump(pid, config, label):
++    diagnostics = Path(config["diagnostics"])
++    spindump_tool = shutil.which("spindump")
++    if spindump_tool:
++        if not diagnostic_target_matches(pid, config, diagnostics / "{}_spindump_command.log".format(label)):
++            return
++        spindump_path = diagnostics / "{}_spindump.txt".format(label)
++        try:
++            result = subprocess.run(
++                [spindump_tool, str(pid), "2", "10", "-o", str(spindump_path)],
++                stdout=subprocess.PIPE,
++                stderr=subprocess.STDOUT,
++                text=True,
++                check=False,
++                timeout=15,
++            )
++            (diagnostics / "{}_spindump_command.log".format(label)).write_text(
++                "spindump exited with status {}\n{}".format(result.returncode, result.stdout),
++                encoding="utf-8",
++            )
++        except (OSError, subprocess.TimeoutExpired) as error:
++            (diagnostics / "{}_spindump_command.log".format(label)).write_text(
++                "spindump failed: {}\n".format(error), encoding="utf-8"
++            )
++    else:
++        (diagnostics / "{}_spindump_command.log".format(label)).write_text(
++            "spindump was not found in PATH.\n", encoding="utf-8"
++        )
++
++
++def monitor_lldb(lldb_process, config, log_path):
++    state_file = Path(config["state_file"])
++    pid = None
++    last_progress = time.monotonic()
++    last_metrics = None
++    freeze_reported = False
++    last_fatal_scan = 0
++    reported_fatal = set()
++    fatal_offsets = {}
++    engine_error_requested = False
++    handled_event = None
++    observed_state = False
++
++    while lldb_process.poll() is None:
++        state = read_state(state_file, missing_ok=not observed_state)
++        observed_state = observed_state or bool(state)
++        if not observed_state and time.monotonic() - config["started_monotonic"] >= STARTUP_GRACE:
++            raise RuntimeError("LLDB did not publish its state within {} seconds.".format(STARTUP_GRACE))
++        event = state.get("event")
++        pid = state.get("pid") or pid
++
++        exit_status = state.get("exit_status")
++        if event == "crash_exit" and exit_status is not None and exit_status < 0:
++            try:
++                lldb_output = Path(config["lldb_log"]).read_text(
++                    encoding="utf-8", errors="replace"
++                ).lower()
++            except OSError:
++                lldb_output = ""
++            if "attach failed" in lldb_output or "not allowed to attach" in lldb_output:
++                event = "launch_error"
++
++        event_key = (event, state.get("updated_at"))
++        if event == "crash_stopped" and event_key != handled_event:
++            handled_event = event_key
++            log_message(log_path, "LLDB stopped the game ({}); capturing diagnostics. Manual intervention is required.".format(state.get("stop_reason")))
++            log_message(log_path, "To request a manual resume after diagnostics: {}".format(manual_resume_command(config)))
++            notify("OpenXRay stopped in LLDB", "Diagnostics are being collected. See launcher.log for manual resume instructions.", config)
++
++        if event in ("crash_captured", "snapshot_failed") and event_key != handled_event:
++            handled_event = event_key
++            log_message(log_path, "LLDB stop: {} (code {}); thread reasons: {}".format(
++                state.get("stop_reason"), state.get("stop_reason_code"), state.get("thread_stop_reasons")
++            ))
++            log_message(log_path, "The game remains stopped. Resuming may not recover from an exception. To request a manual resume, run: {}".format(manual_resume_command(config)))
++            copy_engine_logs(config)
++            reports = preserve_crash_reports(config)
++            if state.get("snapshot_error"):
++                log_message(log_path, "LLDB snapshot failed:\n{}".format(state["snapshot_error"]))
++            else:
++                log_message(log_path, "LLDB snapshot saved at {}; {} macOS report(s).".format(state.get("snapshot"), len(reports)))
++            title = "OpenXRay snapshot failed" if event == "snapshot_failed" else "OpenXRay diagnostics collected"
++            notify(title, "The game remains stopped. See launcher.log for results and manual resume instructions.", config)
++
++        if event in ("resume_error", "request_error") and event_key != handled_event:
++            handled_event = event_key
++            log_message(log_path, "Manual request failed: {}".format(state.get("error")))
++            notify("OpenXRay request failed", "See launcher.log for details.", config)
++
++        if event in ("crash_stopped", "crash_captured", "snapshot_failed", "resume_error"):
++            time.sleep(0.5)
++            continue
++
++        if event in ("normal_exit", "crash_exit", "detached", "invalid"):
++            break
++        if event == "launch_error":
++            copy_engine_logs(config)
++            log_message(log_path, "LLDB/macOS denied debugger access; see lldb.log.")
++            notify("OpenXRay was not launched", "LLDB/macOS denied debugger access. See launcher.log and lldb.log.", config)
++            break
++        if event == "monitor_error":
++            log_message(log_path, "LLDB monitor error: {}".format(state.get("error", "see lldb.log")))
++            if state.get("recovery"):
++                log_message(log_path, state["recovery"])
++            notify("OpenXRay monitor error", "Check the configured diagnostics folder.", config)
++            break
++
++        now = time.monotonic()
++        if now - last_fatal_scan >= 1:
++            last_fatal_scan = now
++            for item in Path(config["log_dir"]).glob("openxray_*.log"):
++                try:
++                    stat = item.stat()
++                    if stat.st_mtime < config["started_at"] - 2:
++                        continue
++                    key = str(item)
++                    offset, first_line = fatal_offsets.get(key, (0, 1))
++                    if stat.st_size < offset:
++                        offset, first_line = 0, 1
++                    with item.open("r", encoding="utf-8", errors="replace") as stream:
++                        stream.seek(offset)
++                        text = stream.read()
++                        fatal_offsets[key] = (stream.tell(), first_line + text.count("\n"))
++                except OSError:
++                    continue
++                for line_number, line in enumerate(text.splitlines(), start=first_line):
++                    if not FATAL_LOG_RE.search(line):
++                        continue
++                    if "too many lmap-textures" in line.lower():
++                        continue
++                    token = "{}:{}".format(item.name, line_number)
++                    if token in reported_fatal:
++                        continue
++                    reported_fatal.add(token)
++                    if not engine_error_requested:
++                        engine_error_requested = True
++                        copy_engine_logs(config)
++                        log_message(log_path, "Engine fatal/assert marker detected in {}:{}; collecting live diagnostics, not treating it as proof of a crash.".format(item.name, line_number))
++                        if pid:
++                            label = "engine_error_{}".format(time.time_ns())
++                            run_sample(pid, config, label)
++                            run_spindump(pid, config, label)
++                    break
++
++        if pid and now - config["started_monotonic"] >= STARTUP_GRACE:
++            metrics = process_metrics(pid, config)
++            if metrics is not None:
++                if last_metrics is None:
++                    last_metrics = metrics
++                    last_progress = now
++                else:
++                    _, cpu, files = metrics
++                    _, old_cpu, old_files = last_metrics
++                    if files != old_files or cpu - old_cpu >= 0.05:
++                        last_progress = now
++                        if freeze_reported:
++                            log_message(log_path, "Freeze suspicion cleared because process or log activity resumed.")
++                            notify("OpenXRay responsive", "Activity resumed; the monitor will keep watching.", config)
++                            freeze_reported = False
++                    last_metrics = metrics
++
++                if not freeze_reported and now - last_progress >= FREEZE_TIMEOUT:
++                    freeze_reported = True
++                    log_message(log_path, "No process CPU or log progress for {} seconds; collecting live freeze diagnostics without stopping the game.".format(FREEZE_TIMEOUT))
++                    notify(
++                        "OpenXRay may be frozen",
++                        "Collecting diagnostics. The game will not be stopped; intervene manually if needed.",
++                        config,
++                    )
++                    label = "freeze_{}".format(time.time_ns())
++                    likely_idle = run_sample(pid, config, label)
++                    run_spindump(pid, config, label)
++                    copy_engine_logs(config)
++                    preserve_crash_reports(config)
++                    idle_note = " The sample suggests a known idle wait." if likely_idle else ""
++                    log_message(log_path, "Live freeze diagnostics collected.{} Waiting for manual intervention.".format(idle_note))
++
++        time.sleep(0.5)
++
++
++def manual_resume_command(config):
++    request = Path(config["request_file"])
++    return "printf '%s\\n' '{}' > {} && mv {} {}".format(
++        '{"action":"continue"}',
++        shlex.quote(str(request) + ".tmp"),
++        shlex.quote(str(request) + ".tmp"),
++        shlex.quote(str(request)),
++    )
++
++
++def report_monitor_error(log_path, config, message):
++    reporting_errors = []
++    try:
++        print(message, file=sys.stderr, flush=True)
++    except OSError as error:
++        reporting_errors.append("Could not write to stderr: {}".format(error))
++    try:
++        log_message(log_path, message)
++    except OSError as error:
++        reporting_errors.append("Could not write to launcher log: {}".format(error))
++    try:
++        notify("OpenXRay monitor error", "See launcher.log and lldb.log. The game may still be running.", config)
++    except OSError as error:
++        reporting_errors.append("Could not send monitor notification: {}".format(error))
++    return reporting_errors
++
++
++def finalize_monitor(lldb_process, config, log_path, reporting_errors: Optional[List[str]] = None):
++    reporting_errors = list(reporting_errors or ())
++    state_path = Path(config["state_file"])
++    state: Optional[Dict[str, Any]]
++    try:
++        state = read_state(state_path)
++    except (FileNotFoundError, ValueError) as error:
++        message = "Cannot read final LLDB state: {}".format(error)
++        if isinstance(error, ValueError):
++            try:
++                preserved = available_path(state_path.with_name("monitor_state_invalid.json"))
++                state_path.replace(preserved)
++                message += "; preserved at {}".format(preserved)
++            except OSError as preserve_error:
++                reporting_errors.append("Could not preserve invalid state: {}".format(preserve_error))
++                state = None
++            else:
++                state = {"event": "monitor_error", "error": message}
++        else:
++            state = {"event": "monitor_error", "error": message}
++        reporting_errors.extend(report_monitor_error(log_path, config, message))
++    except OSError as error:
++        state = None
++        reporting_errors.extend(report_monitor_error(log_path, config, "Cannot read final LLDB state: {}".format(error)))
++    event = state.get("event") if state is not None else None
++    collection_errors = []
++    try:
++        logs = copy_engine_logs(config)
++    except OSError as error:
++        logs = []
++        collection_errors.append("Engine logs: {}".format(error))
++    try:
++        reports = preserve_crash_reports(
++            config, wait_seconds=5 if event != "normal_exit" else 0
++        )
++    except OSError as error:
++        reports = []
++        collection_errors.append("Crash reports: {}".format(error))
++    for error in collection_errors:
++        reporting_errors.extend(report_monitor_error(log_path, config, error))
++
++    try:
++        if event == "crash_exit":
++            notify("OpenXRay stopped", "The game exited abnormally. Check the diagnostics folder.", config)
++        elif event in ("detached", "invalid"):
++            notify("OpenXRay debugger stopped", "LLDB reported {}; check the game and diagnostics.".format(event), config)
++        elif event != "normal_exit":
++            message = "LLDB exited with status {}; last event: {}. See lldb.log.".format(lldb_process.returncode, event)
++            reporting_errors.extend(report_monitor_error(log_path, config, message))
++    except OSError as error:
++        reporting_errors.append("Could not send final notification: {}".format(error))
++
++    if state is not None:
++        state.update({
++            "diagnostics_finalized_at": time.time(),
++            "engine_logs": logs,
++            "crash_reports": reports,
++            "collection_errors": collection_errors,
++            "reporting_errors": reporting_errors,
++            "lldb_exit_status": lldb_process.returncode,
++        })
++        atomic_json(state_path, state)
++
++
++def lldb_command(debugger, command, exe_ctx, result, internal_dict):
++    try:
++        run_lldb_monitor(debugger)
++    except Exception:
++        message = traceback.format_exc()
++        logging_errors = []
++        try:
++            print(message, file=sys.stderr, flush=True)
++        except OSError as error:
++            logging_errors.append("Could not write to LLDB log: {}".format(error))
++        try:
++            config = read_json(Path(os.environ.get("XRAY_MONITOR_CONFIG", "")))
++            if config.get("state_file"):
++                state_path = Path(config["state_file"])
++                try:
++                    state = read_state(state_path, missing_ok=True)
++                except ValueError as error:
++                    preserved = available_path(state_path.with_name("monitor_state_invalid.json"))
++                    state_path.replace(preserved)
++                    logging_errors.append("Preserved invalid LLDB state at {}: {}".format(preserved, error))
++                    state = {}
++                state.update({
++                    "event": "monitor_error",
++                    "error": message,
++                    "recovery": "If a game is running but cannot respond, close it manually using macOS Force Quit.",
++                    "logging_errors": logging_errors,
++                    "updated_at": time.time(),
++                })
++                atomic_json(state_path, state)
++        except (OSError, ValueError, TypeError) as error:
++            logging_errors.append("Could not record monitor error state: {}".format(error))
++        target = debugger.GetSelectedTarget()
++        if target.IsValid():
++            process = target.GetProcess()
++            lldb = __import__("lldb")
++            terminal_states = (lldb.eStateExited, lldb.eStateDetached, lldb.eStateInvalid)
++            if process.IsValid() and process.GetState() not in terminal_states:
++                try:
++                    print("LLDB will remain attached after the monitor error. Close the game manually if needed.", file=sys.stderr, flush=True)
++                except OSError as error:
++                    logging_errors.append("Could not write attachment warning: {}".format(error))
++                while process.IsValid() and process.GetState() not in terminal_states:
++                    time.sleep(1)
++        result.SetError(message + "\n" + "\n".join(logging_errors))
++
++
++def lldb_write_state(config, event, **values):
++    current = read_state(Path(config["state_file"]), missing_ok=True)
++    current.update(values)
++    current.update({"event": event, "updated_at": time.time()})
++    atomic_json(Path(config["state_file"]), current)
++
++
++def lldb_run_command(debugger, command, stream, *, require_output=False):
++    interpreter = debugger.GetCommandInterpreter()
++    result = __import__("lldb").SBCommandReturnObject()
++    interpreter.HandleCommand(command, result)
++    stream.write("(lldb) {}\n".format(command))
++    if result.GetOutput():
++        stream.write(result.GetOutput())
++    if result.GetError():
++        stream.write("ERROR: " + result.GetError())
++    stream.flush()
++    if not result.Succeeded():
++        raise RuntimeError("LLDB command failed: {}: {}".format(command, result.GetError() or "no error text"))
++    if require_output and not (result.GetOutput() or "").strip():
++        raise RuntimeError("LLDB command produced no output: {}".format(command))
++    return result
++
++
++def stop_reason_name(lldb, reason):
++    names = (
++        "Invalid", "None", "Trace", "Breakpoint", "Watchpoint", "Signal",
++        "Exception", "Exec", "PlanComplete", "ThreadExiting",
++        "Instrumentation", "ProcessorTrace", "Fork", "VFork", "VForkDone",
++        "HistoryBoundary", "Interrupt",
++    )
++    for name in names:
++        if getattr(lldb, "eStopReason" + name, None) == reason:
++            return name
++    return str(reason)
++
++
++def matching_dsym(module_path, expected_uuid, extra_candidates=()):
++    candidates = [
++        Path(module_path + ".dSYM"),
++        Path(module_path + ".recovered.dSYM"),
++    ]
++    module = Path(module_path)
++    candidates.append(module.parent / (module.stem + ".dSYM"))
++    candidates.extend(extra_candidates)
++    dwarfdump = shutil.which("dwarfdump")
++    if not dwarfdump:
++        return None
++    for bundle in candidates:
++        dwarf = bundle / "Contents/Resources/DWARF" / module.name
++        if not dwarf.is_file():
++            continue
++        try:
++            result = subprocess.run(
++                [dwarfdump, "--uuid", str(dwarf)],
++                text=True,
++                stdout=subprocess.PIPE,
++                stderr=subprocess.DEVNULL,
++                check=False,
++                timeout=10,
++            )
++        except (OSError, subprocess.TimeoutExpired):
++            continue
++        if expected_uuid and expected_uuid in result.stdout:
++            return bundle
++    return None
++
++
++def add_frame_symbols(debugger, process, config, stream):
++    modules = {}
++    for thread_index in range(process.GetNumThreads()):
++        thread = process.GetThreadAtIndex(thread_index)
++        for frame_index in range(min(thread.GetNumFrames(), 24)):
++            module = thread.GetFrameAtIndex(frame_index).GetModule()
++            if module.IsValid():
++                file_spec = module.GetFileSpec()
++                directory = file_spec.GetDirectory() or ""
++                filename = file_spec.GetFilename() or ""
++                path = os.path.join(directory, filename) if directory else filename
++                uuid = module.GetUUIDString()
++                if path and uuid:
++                    modules[path] = uuid
++
++    dsymutil = shutil.which("dsymutil")
++    symbol_root = Path(config["diagnostics"]) / "symbols"
++    symbol_root.mkdir(parents=True, exist_ok=True)
++    for module_path, uuid in list(modules.items())[:6]:
++        bundle = matching_dsym(module_path, uuid)
++        if bundle is None and dsymutil:
++            output = available_path(symbol_root / (Path(module_path).name + ".dSYM"))
++            try:
++                result = subprocess.run(
++                    [dsymutil, "-o", str(output), module_path],
++                    text=True,
++                    stdout=subprocess.PIPE,
++                    stderr=subprocess.STDOUT,
++                    check=False,
++                    timeout=25,
++                )
++                with (symbol_root / "dsymutil.log").open("a", encoding="utf-8") as log:
++                    log.write("### {} (status {})\n{}\n".format(module_path, result.returncode, result.stdout))
++                if result.returncode == 0:
++                    bundle = matching_dsym(module_path, uuid, [output])
++                    if bundle is None:
++                        with (symbol_root / "dsymutil.log").open("a", encoding="utf-8") as log:
++                            log.write("### generated dSYM did not match UUID {}: {}\n".format(uuid, output))
++            except subprocess.TimeoutExpired:
++                with (symbol_root / "dsymutil.log").open("a", encoding="utf-8") as log:
++                    log.write("### timed out: {}\n".format(module_path))
++            except OSError as error:
++                with (symbol_root / "dsymutil.log").open("a", encoding="utf-8") as log:
++                    log.write("### failed to run dsymutil for {}: {}\n".format(module_path, error))
++        if bundle is not None:
++            command = 'target symbols add "{}"'.format(str(bundle).replace('"', '\\"'))
++            lldb_run_command(debugger, command, stream)
++
++
++def capture_snapshot(debugger, process, config, reason):
++    lldb = __import__("lldb")
++    output = available_path(Path(config["diagnostics"]) / "{}_snapshot.txt".format(reason))
++    with output.open("x", encoding="utf-8") as stream:
++        stream.write("Reason: {}\nPID: {}\n".format(reason, process.GetProcessID()))
++        stream.write("Captured: {}\n\n".format(datetime.now().astimezone().isoformat()))
++        if not process.GetNumThreads():
++            raise RuntimeError("LLDB snapshot has no threads to inspect")
++        lldb_run_command(debugger, "process status", stream, require_output=True)
++        lldb_run_command(debugger, "process status -v", stream, require_output=True)
++        lldb_run_command(debugger, "target modules list -f -u -S", stream, require_output=True)
++        for index in range(process.GetNumThreads()):
++            thread = process.GetThreadAtIndex(index)
++            lldb_run_command(debugger, "thread select {}".format(thread.GetIndexID()), stream)
++            lldb_run_command(debugger, "register read -a", stream, require_output=True)
++            stream.write(
++                "Thread {} stop reason: {}\n".format(
++                    thread.GetIndexID(),
++                    stop_reason_name(lldb, thread.GetStopReason()),
++                )
++            )
++        lldb_run_command(debugger, "thread backtrace all", stream, require_output=True)
++        stream.write("\n--- Matching symbols from existing debug objects ---\n")
++        stream.flush()
++        add_frame_symbols(debugger, process, config, stream)
++        lldb_run_command(debugger, "target modules list -f -u -S", stream, require_output=True)
++        lldb_run_command(debugger, "thread backtrace all", stream, require_output=True)
++        for index in range(process.GetNumThreads()):
++            thread = process.GetThreadAtIndex(index)
++            if thread.GetNumFrames():
++                frame = thread.GetFrameAtIndex(0)
++                lldb_run_command(debugger, "image lookup -a 0x{:x}".format(frame.GetPC()), stream, require_output=True)
++    if not output.is_file() or output.stat().st_size == 0:
++        raise RuntimeError("LLDB snapshot was not written: {}".format(output))
++    return output
++
++
++def run_lldb_monitor(debugger):
++    lldb = __import__("lldb")
++    config = read_json(Path(os.environ["XRAY_MONITOR_CONFIG"]))
++    target = debugger.CreateTarget(config["executable"])
++    if not target.IsValid():
++        raise RuntimeError("LLDB could not create the xr_3da target.")
++
++    with open(config["signal_config_log"], "a", encoding="utf-8") as stream:
++        lldb_run_command(debugger, "settings set target.detach-on-error true", stream)
++        for signal_name in (
++            "SIGSEGV", "SIGABRT", "SIGTRAP", "SIGBUS", "SIGILL",
++            "SIGFPE", "SIGSYS", "SIGQUIT", "SIGXCPU", "SIGXFSZ",
++            "SIGEMT", "SIGTERM", "SIGINT", "SIGVTALRM", "SIGHUP",
++            "SIGALRM", "SIGPIPE", "SIGPROF", "SIGUSR1", "SIGUSR2",
++        ):
++            lldb_run_command(
++                debugger,
++                "process handle {} -s true -n true -p false".format(signal_name),
++                stream,
++            )
++
++    launch_info = lldb.SBLaunchInfo(config["arguments"])
++    launch_info.SetWorkingDirectory(config["runtime"])
++    listener = lldb.SBListener("OpenXRay automatic monitor")
++    launch_info.SetListener(listener)
++    launch_info.AddOpenFileAction(1, config["stdout_log"], False, True)
++    launch_info.AddOpenFileAction(2, config["stderr_log"], False, True)
++    error = lldb.SBError()
++    process = target.Launch(launch_info, error)
++    if not process.IsValid():
++        raise RuntimeError("LLDB failed to launch xr_3da: {}".format(error.GetCString()))
++
++    pid = process.GetProcessID()
++    listener.StartListeningForEvents(
++        process.GetBroadcaster(), lldb.SBProcess.eBroadcastBitStateChanged
++    )
++    lldb_write_state(config, "running", pid=pid)
++    captured_stop = False
++    while True:
++        event = lldb.SBEvent()
++        listener.WaitForEvent(1, event)
++        state = process.GetState() if process.IsValid() else lldb.eStateInvalid
++        if state in (lldb.eStateStopped, lldb.eStateCrashed):
++            thread = process.GetSelectedThread()
++            reasons = []
++            selected_priority = -1
++            for index in range(process.GetNumThreads()):
++                candidate = process.GetThreadAtIndex(index)
++                if candidate.IsValid():
++                    candidate_reason = candidate.GetStopReason()
++                    reasons.append({
++                        "thread": candidate.GetIndexID(),
++                        "reason": stop_reason_name(lldb, candidate_reason),
++                        "reason_code": candidate_reason,
++                    })
++                    if candidate_reason in (lldb.eStopReasonSignal, lldb.eStopReasonException):
++                        priority = 2
++                    elif candidate_reason not in (lldb.eStopReasonInvalid, lldb.eStopReasonNone):
++                        priority = 1
++                    else:
++                        priority = 0
++                    if priority > selected_priority:
++                        thread = candidate
++                        selected_priority = priority
++            stop_reason = thread.GetStopReason() if thread.IsValid() else lldb.eStopReasonInvalid
++            if not captured_stop:
++                signal_name = None
++                exception_info = None
++                if thread.IsValid() and stop_reason == lldb.eStopReasonSignal:
++                    signal_number = (
++                        thread.GetStopReasonDataAtIndex(0)
++                        if thread.GetStopReasonDataCount()
++                        else 0
++                    )
++                    if signal_number:
++                        signal_name = process.GetUnixSignals().GetSignalAsCString(signal_number)
++                elif thread.IsValid() and stop_reason == lldb.eStopReasonException:
++                    exception_info = "LLDB reported an exception stop; see the crash snapshot."
++                lldb_write_state(
++                    config,
++                    "crash_stopped",
++                    pid=pid,
++                    signal=signal_name,
++                    exception=exception_info,
++                    stop_reason=stop_reason_name(lldb, stop_reason),
++                    stop_reason_code=stop_reason,
++                    thread_stop_reasons=reasons,
++                    process_state="crashed" if state == lldb.eStateCrashed else "stopped",
++                    snapshot=None,
++                    snapshot_error=None,
++                )
++                try:
++                    snapshot = capture_snapshot(debugger, process, config, "crash")
++                except Exception:
++                    lldb_write_state(config, "snapshot_failed", pid=pid, snapshot_error=traceback.format_exc())
++                else:
++                    lldb_write_state(config, "crash_captured", pid=pid, snapshot=str(snapshot))
++                captured_stop = True
++        elif captured_stop and state not in (lldb.eStateExited, lldb.eStateDetached, lldb.eStateInvalid):
++            captured_stop = False
++            lldb_write_state(config, "running", pid=pid)
++
++        if state in (lldb.eStateExited, lldb.eStateDetached, lldb.eStateInvalid):
++            status = process.GetExitStatus() if process.IsValid() else -1
++            description = process.GetExitDescription() if process.IsValid() else "LLDB process became invalid."
++            process_state = {
++                lldb.eStateExited: "exited",
++                lldb.eStateDetached: "detached",
++                lldb.eStateInvalid: "invalid",
++            }[state]
++            event = ("normal_exit" if status == 0 else "crash_exit") if state == lldb.eStateExited else process_state
++            lldb_write_state(
++                config,
++                event,
++                pid=pid,
++                process_state=process_state,
++                exit_status=status,
++                exit_description=description,
++            )
++            return
++
++        request_path = Path(config["request_file"])
++        if request_path.is_file():
++            processed = available_path(request_path.with_name("monitor_request_processed.json"))
++            request_path.replace(processed)
++            try:
++                request = read_json(processed)
++                action = request.get("action")
++            except (OSError, ValueError) as error:
++                error_event = "resume_error" if captured_stop else "request_error"
++                lldb_write_state(config, error_event, pid=pid, error=str(error))
++                continue
++            if action == "continue" and state in (lldb.eStateStopped, lldb.eStateCrashed):
++                error = process.Continue()
++                if error.Fail():
++                    lldb_write_state(config, "resume_error", pid=pid, error=error.GetCString())
++                else:
++                    captured_stop = False
++                    lldb_write_state(config, "running", pid=pid)
++            else:
++                error_event = "resume_error" if captured_stop else "request_error"
++                lldb_write_state(config, error_event, pid=pid, error="Invalid request or process is not stopped: {}".format(action))
++
++
++def __lldb_init_module(debugger, internal_dict):
++    debugger.HandleCommand("command script add -f {}.lldb_command openxray-automatic-monitor".format(__name__))
++
++
++def create_diagnostics():
++    default_root = Path.home() / "Desktop"
++    if not default_root.is_dir():
++        default_root = Path.home()
++    root = Path(os.environ.get("XRAY_DIAGNOSTICS_DIR", default_root)).expanduser().resolve()
++    protected = (RUNTIME, OVERLAY_APPDATA, DEFAULT_ORIGINAL_GAME_DIR, ORIGINAL_GAME_DIR) + EXTRA_PROTECTED_DIRS
++    for folder in protected:
++        if os.path.commonpath((str(root), str(folder))) == str(folder):
++            raise RuntimeError("Diagnostics directory must not be inside game data or the overlay: {}".format(root))
++    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
++    base = root / "OpenXRay_Diagnostics_{}".format(stamp)
++    root.mkdir(parents=True, exist_ok=True)
++    path = base
++    suffix = 1
++    while True:
++        try:
++            path.mkdir(mode=0o700)
++            return path
++        except FileExistsError:
++            path = Path(str(base) + "_{}".format(suffix))
++            suffix += 1
++
++
++def main():
++    diagnostics = create_diagnostics()
++    launcher_log = diagnostics / "launcher.log"
++    log_dir = OVERLAY_APPDATA / "logs"
++    log_message(launcher_log, "Diagnostics folder: {}".format(diagnostics))
++    if " " in str(OVERLAY_APPDATA):
++        log_message(launcher_log, "Startup error: the engine does not support spaces in -overlaypath.")
++        raise RuntimeError("The engine does not support spaces in -overlaypath: {}".format(OVERLAY_APPDATA))
++    game_roots = (DEFAULT_ORIGINAL_GAME_DIR, ORIGINAL_GAME_DIR) + EXTRA_PROTECTED_DIRS
++    if any(os.path.commonpath((str(path), str(root))) == str(root)
++           for path in (RUNTIME, OVERLAY_APPDATA) for root in game_roots):
++        log_message(launcher_log, "Startup error: runtime and overlay must be outside the original game directory.")
++        raise RuntimeError("Runtime and overlay must be outside the original game directory.")
++    if not EXECUTABLE.is_file() or not os.access(str(EXECUTABLE), os.X_OK):
++        log_message(launcher_log, "Startup error: executable is missing or not executable: {}".format(EXECUTABLE))
++        raise RuntimeError("Executable is missing or not executable: {}".format(EXECUTABLE))
++    if not RUNTIME.is_dir() or not log_dir.is_dir():
++        log_message(launcher_log, "Startup error: isolated runtime or its log directory is missing.")
++        raise RuntimeError("Isolated runtime or its log directory is missing.")
++    lldb = shutil.which("lldb")
++    if not lldb:
++        log_message(launcher_log, "Startup error: lldb was not found in PATH.")
++        raise RuntimeError("lldb was not found in PATH.")
++
++    with lock_game_directories((RUNTIME, OVERLAY_APPDATA)) as lock_descriptors:
++        return run_session(diagnostics, log_dir, lldb, lock_descriptors)
++
++
++def run_session(diagnostics, log_dir, lldb, lock_descriptors):
++    launcher_log = diagnostics / "launcher.log"
++    config = {
++        "diagnostics": str(diagnostics),
++        "runtime": str(RUNTIME),
++        "executable": str(EXECUTABLE),
++        "arguments": ARGUMENTS,
++        "freeze_timeout_seconds": FREEZE_TIMEOUT,
++        "startup_grace_seconds": STARTUP_GRACE,
++        "log_dir": str(log_dir),
++        "started_at": time.time(),
++        "started_monotonic": time.monotonic(),
++        "state_file": str(diagnostics / "monitor_state.json"),
++        "request_file": str(diagnostics / "monitor_request.json"),
++        "stdout_log": str(diagnostics / "game.stdout.log"),
++        "stderr_log": str(diagnostics / "game.stderr.log"),
++        "lldb_log": str(diagnostics / "lldb.log"),
++        "signal_config_log": str(diagnostics / "signal_configuration.log"),
++    }
++    preserve_previous_lua_logs(config)
++    atomic_json(Path(diagnostics / "monitor_config.json"), config)
++    commands = diagnostics / "lldb_commands.txt"
++    commands.write_text(
++        'command script import "{}"\nopenxray-automatic-monitor\n'.format(
++            str(Path(__file__).resolve()).replace('"', '\\"')
++        ),
++        encoding="utf-8",
++    )
++    env = os.environ.copy()
++    env["XRAY_MONITOR_CONFIG"] = str(diagnostics / "monitor_config.json")
++
++    log_message(launcher_log, "Starting xr_3da under LLDB; the game will not be restarted automatically.")
++    log_message(
++        launcher_log,
++        "Watchdog thresholds: {} seconds without CPU/log activity, {} seconds startup grace; no automatic game termination.".format(
++            FREEZE_TIMEOUT, STARTUP_GRACE
++        ),
++    )
++    with (diagnostics / "lldb.log").open("w", encoding="utf-8") as lldb_output:
++        process = subprocess.Popen(
++            [lldb, "--batch", "--source", str(commands)],
++            cwd=str(RUNTIME),
++            env=env,
++            stdout=lldb_output,
++            stderr=subprocess.STDOUT,
++            pass_fds=lock_descriptors,
++        )
++        monitor_error = None
++        reporting_errors = []
++        try:
++            monitor_lldb(process, config, launcher_log)
++        except Exception as error:
++            monitor_error = error
++            reporting_errors = report_monitor_error(
++                launcher_log, config,
++                "Parent monitor failed; LLDB remains supervised until it exits. Close the game manually if needed.\n{}".format(traceback.format_exc()),
++            )
++        finally:
++            process.wait()
++        finalize_monitor(process, config, launcher_log, reporting_errors)
++        if monitor_error is not None:
++            raise RuntimeError("Parent monitor failed; see diagnostics.") from monitor_error
++    log_message(launcher_log, "Monitor finished. Diagnostics are in {}".format(diagnostics))
++    return 0
++
++
++if __name__ == "__main__":
++    try:
++        if sys.argv[1:] != ["--launch"] or os.environ.get("XRAY_MONITOR_LAUNCH_REQUEST") != "1":
++            raise RuntimeError("Start the game explicitly using Launch_OpenXRay_COP.command.")
++        sys.exit(main())
++    except Exception as error:
++        print("OpenXRay monitor failed: {}".format(error), file=sys.stderr, flush=True)
++        traceback.print_exc()
++        sys.exit(1)
+diff --git a/tools/openxray_process_identity.py b/tools/openxray_process_identity.py
+new file mode 100644
+--- /dev/null
++++ b/tools/openxray_process_identity.py
+@@ -0,0 +1,101 @@
++"""Read macOS process identity without controlling the target process.
++
++An identity is a snapshot, not evidence that a session has ended. In
++particular, lookup errors must never be treated as proof of termination.
++"""
++
++import ctypes
++import errno
++import sys
++import uuid
++from dataclasses import dataclass
++
++
++_PROC_PIDTBSDINFO = 3
++
++
++class _ProcBsdInfo(ctypes.Structure):
++    _fields_ = [
++        ("flags", ctypes.c_uint32),
++        ("status", ctypes.c_uint32),
++        ("xstatus", ctypes.c_uint32),
++        ("pid", ctypes.c_uint32),
++        ("ppid", ctypes.c_uint32),
++        ("uid", ctypes.c_uint32),
++        ("gid", ctypes.c_uint32),
++        ("ruid", ctypes.c_uint32),
++        ("rgid", ctypes.c_uint32),
++        ("svuid", ctypes.c_uint32),
++        ("svgid", ctypes.c_uint32),
++        ("reserved", ctypes.c_uint32),
++        ("comm", ctypes.c_char * 16),
++        ("name", ctypes.c_char * 32),
++        ("nfiles", ctypes.c_uint32),
++        ("pgid", ctypes.c_uint32),
++        ("pjobc", ctypes.c_uint32),
++        ("tdev", ctypes.c_uint32),
++        ("tpgid", ctypes.c_uint32),
++        ("nice", ctypes.c_int32),
++        ("start_sec", ctypes.c_uint64),
++        ("start_usec", ctypes.c_uint64),
++    ]
++
++
++@dataclass(frozen=True)
++class ProcessIdentity:
++    boot_id: str
++    pid: int
++    start_sec: int
++    start_usec: int
++
++
++def _boot_id():
++    libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
++    sysctlbyname = libc.sysctlbyname
++    sysctlbyname.argtypes = [
++        ctypes.c_char_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_size_t),
++        ctypes.c_void_p, ctypes.c_size_t,
++    ]
++    sysctlbyname.restype = ctypes.c_int
++    buffer = ctypes.create_string_buffer(64)
++    length = ctypes.c_size_t(len(buffer))
++    if sysctlbyname(b"kern.bootsessionuuid", buffer, ctypes.byref(length), None, 0) != 0:
++        error = ctypes.get_errno() or errno.EIO
++        raise OSError(error, "Cannot read macOS boot session identity")
++    if not 1 <= length.value <= len(buffer):
++        raise ValueError("Invalid macOS boot session identity length")
++    try:
++        return str(uuid.UUID(buffer.value.decode("ascii")))
++    except (UnicodeDecodeError, ValueError) as error:
++        raise ValueError("Invalid macOS boot session identity") from error
++
++
++def _process_info(pid):
++    libproc = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True)
++    proc_pidinfo = libproc.proc_pidinfo
++    proc_pidinfo.argtypes = [
++        ctypes.c_int, ctypes.c_int, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_int,
++    ]
++    proc_pidinfo.restype = ctypes.c_int
++    info = _ProcBsdInfo()
++    ctypes.set_errno(0)
++    size = proc_pidinfo(pid, _PROC_PIDTBSDINFO, 0, ctypes.byref(info), ctypes.sizeof(info))
++    if size != ctypes.sizeof(info):
++        error = ctypes.get_errno() or errno.EIO
++        raise OSError(error, "Cannot read complete process identity for PID {}".format(pid))
++    if info.pid != pid or info.start_sec == 0 or info.start_usec >= 1_000_000:
++        raise ValueError("Invalid process identity returned for PID {}".format(pid))
++    return info
++
++
++def capture_process_identity(pid):
++    """Return a checked snapshot, or raise if identity cannot be established."""
++    if sys.platform != "darwin":
++        raise RuntimeError("Process identity is supported only on macOS")
++    if type(pid) is not int or not 0 < pid <= 2_147_483_647:
++        raise ValueError("PID must be a positive signed 32-bit integer")
++    boot_before = _boot_id()
++    info = _process_info(pid)
++    if _boot_id() != boot_before:
++        raise RuntimeError("Boot identity changed while reading process identity")
++    return ProcessIdentity(boot_before, pid, info.start_sec, info.start_usec)
+diff --git a/tools/test_openxray_process_identity.py b/tools/test_openxray_process_identity.py
+new file mode 100644
+--- /dev/null
++++ b/tools/test_openxray_process_identity.py
+@@ -0,0 +1,88 @@
++import os
++import subprocess
++import sys
++import unittest
++import uuid
++from unittest.mock import patch
++
++import openxray_process_identity as identity
++
++
++@unittest.skipUnless(sys.platform == "darwin", "requires macOS libproc")
++class ProcessIdentityTests(unittest.TestCase):
++    def test_self_identity_is_stable(self):
++        first = identity.capture_process_identity(os.getpid())
++        second = identity.capture_process_identity(os.getpid())
++        self.assertEqual(first, second)
++        self.assertEqual(first.pid, os.getpid())
++        self.assertEqual(str(uuid.UUID(first.boot_id)), first.boot_id)
++        self.assertGreater(first.start_sec, 0)
++        self.assertLess(first.start_usec, 1_000_000)
++
++    def test_synthetic_child_identity_and_exit(self):
++        child = subprocess.Popen(
++            [sys.executable, "-B", "-c", "import sys; sys.stdin.read()"],
++            stdin=subprocess.PIPE,
++        )
++        try:
++            snapshot = identity.capture_process_identity(child.pid)
++            self.assertEqual(snapshot.pid, child.pid)
++            self.assertEqual(snapshot.boot_id, identity.capture_process_identity(os.getpid()).boot_id)
++        finally:
++            child.communicate(input=b"")
++        self.assertEqual(child.returncode, 0)
++        try:
++            later = identity.capture_process_identity(child.pid)
++        except OSError:
++            pass
++        else:
++            self.assertNotEqual(snapshot, later)
++
++    def test_invalid_pid_is_rejected(self):
++        for value in (0, -1, True, 2_147_483_648, "123"):
++            with self.subTest(value=value), self.assertRaises(ValueError):
++                identity.capture_process_identity(value)
++
++    def test_process_lookup_failure_is_not_an_exit_result(self):
++        with patch.object(identity, "_boot_id", return_value=str(uuid.uuid4())), \
++                patch.object(identity, "_process_info", side_effect=PermissionError("denied")):
++            with self.assertRaises(PermissionError):
++                identity.capture_process_identity(123)
++
++    def test_boot_change_is_rejected(self):
++        info = identity._ProcBsdInfo()
++        info.pid = 123
++        info.start_sec = 10
++        with patch.object(identity, "_boot_id", side_effect=[str(uuid.uuid4()), str(uuid.uuid4())]), \
++                patch.object(identity, "_process_info", return_value=info):
++            with self.assertRaisesRegex(RuntimeError, "Boot identity changed"):
++                identity.capture_process_identity(123)
++
++    def test_start_time_distinguishes_reused_pid(self):
++        boot = str(uuid.uuid4())
++        first = identity._ProcBsdInfo()
++        first.pid, first.start_sec = 123, 10
++        second = identity._ProcBsdInfo()
++        second.pid, second.start_sec = 123, 11
++        with patch.object(identity, "_boot_id", return_value=boot), \
++                patch.object(identity, "_process_info", side_effect=[first, second]):
++            self.assertNotEqual(
++                identity.capture_process_identity(123),
++                identity.capture_process_identity(123),
++            )
++
++    def test_incomplete_native_result_is_rejected(self):
++        class ShortRead:
++            def __call__(self, *args):
++                return 1
++
++        class FakeLibrary:
++            proc_pidinfo = ShortRead()
++
++        with patch.object(identity.ctypes, "CDLL", return_value=FakeLibrary()):
++            with self.assertRaisesRegex(OSError, "complete process identity"):
++                identity._process_info(123)
++
++
++if __name__ == "__main__":
++    unittest.main()

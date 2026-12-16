@@ -1,0 +1,1805 @@
+diff --git a/src/xrGame/ai/stalker/ai_stalker_fire.cpp b/src/xrGame/ai/stalker/ai_stalker_fire.cpp
+index 5d312481953f706df9fc909f2c8d89ec1d71983b..9ee2c4b0dd43e786cee3cb2b802908fdb602013e 100644
+--- a/src/xrGame/ai/stalker/ai_stalker_fire.cpp
++++ b/src/xrGame/ai/stalker/ai_stalker_fire.cpp
+@@ -694,7 +694,7 @@ void CAI_Stalker::can_kill_entity(
+ 
+     VERIFY(!fis_zero(direction.square_magnitude()));
+ 
+-    collide::ray_defs ray_defs(position, direction, distance, CDB::OPT_CULL, collide::rqtBoth);
++    collide::ray_defs ray_defs(position, direction, distance, 0, collide::rqtBoth);
+     VERIFY(!fis_zero(ray_defs.dir.square_magnitude()));
+ 
+     ray_query_param params(this, memory().visual().transparency_threshold(), distance);
+diff --git a/src/xrGame/detail_path_ab_test.h b/src/xrGame/detail_path_ab_test.h
+new file mode 100644
+--- /dev/null
++++ b/src/xrGame/detail_path_ab_test.h
+@@ -0,0 +1,24 @@
++#pragma once
++
++#include <cstring>
++
++#include "xrCore/xrCore.h"
++
++namespace detail_path_ab_test
++{
++inline bool enabled()
++{
++    static const bool value = Core.Params && std::strstr(Core.Params, "-detail_path_ab_test");
++    return value;
++}
++
++inline bool fallback_enabled()
++{
++    return false;
++}
++
++inline const char* run_name()
++{
++    return fallback_enabled() ? "A_fallback_on" : "B_fallback_off";
++}
++}
+diff --git a/src/xrGame/detail_path_builder.h b/src/xrGame/detail_path_builder.h
+index 88e2cb8e4ddb8afdf2ccb8df89d2a06d7953f0f3..1b73ebf2df4789180d58f8cd275e44445ef98cec 100644
+--- a/src/xrGame/detail_path_builder.h
++++ b/src/xrGame/detail_path_builder.h
+@@ -10,6 +10,10 @@
+ 
+ #include "movement_manager.h"
+ #include "detail_path_manager.h"
++#include "xrEngine/Stats.h"
++#include <chrono>
++
++void LogMovementPathBuildState(CMovementManager* manager, int movement_state, bool movement_executing);
+ 
+ class CDetailPathBuilder
+ {
+@@ -48,14 +52,34 @@ public:
+         if (separate_computing)
+             m_object->m_wait_for_distributed_computation = false;
+ 
++        const auto path_start = std::chrono::steady_clock::now();
+         m_object->detail().build_path(*m_level_path, m_path_vertex_index);
++        const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(
++            std::chrono::steady_clock::now() - path_start).count();
++        PerformanceMetrics::RecordPathAttempt(
++            PerformanceMetrics::EPathStage::Detail, static_cast<std::uint64_t>(elapsed), m_object->detail().failed());
+ 
+         m_object->on_build_path();
+ 
+         if (m_object->detail().failed())
++        {
++            m_object->m_detail_path_retry_pending = true;
++            m_object->m_detail_path_retry_time = Device.dwTimeGlobal;
++            m_object->m_detail_path_retry_start_vertex = m_object->object().ai_location().level_vertex_id();
++            m_object->m_detail_path_retry_level_dest_vertex = m_object->level_path().dest_vertex_id();
++            m_object->m_detail_path_retry_game_dest_vertex =
++                static_cast<u32>(m_object->game_dest_vertex_id());
++            m_object->m_detail_path_retry_path_type = static_cast<u32>(m_object->m_path_type);
++            m_object->m_detail_path_retry_dest_position = m_object->detail().dest_position();
+             m_object->m_path_state = CMovementManager::ePathStateBuildLevelPath;
++        }
+         else
++        {
++            m_object->m_detail_path_retry_pending = false;
+             m_object->m_path_state = CMovementManager::ePathStatePathVerification;
++        }
++
++        LogMovementPathBuildState(m_object, static_cast<int>(m_object->m_path_state), m_object->move_along_path());
+     }
+ 
+     void process() { process_impl(); }
+diff --git a/src/xrGame/detail_path_manager.cpp b/src/xrGame/detail_path_manager.cpp
+index c8d36069680320c12c7c34ab5b39624648638799..be6ab1e2de247d63d8499c4e344e67695818b92c 100644
+--- a/src/xrGame/detail_path_manager.cpp
++++ b/src/xrGame/detail_path_manager.cpp
+@@ -46,14 +46,18 @@ void CDetailPathManager::reinit()
+ 
+ bool CDetailPathManager::valid() const
+ {
+-    bool b = true;
+-    b = b && !m_path.empty();
++    if (m_path.empty())
++        return false;
++
+     if (m_state_patrol_path)
+-        b = b && (fis_zero(m_path[m_last_patrol_point].position.distance_to_xz_sqr(m_corrected_dest_position)));
+-    else
+-        b = b && fis_zero(m_path.back().position.distance_to_xz_sqr(m_corrected_dest_position));
++    {
++        if (m_last_patrol_point >= m_path.size())
++            return false;
++        return fis_zero(m_path[m_last_patrol_point].position.distance_to_xz_sqr(m_corrected_dest_position));
++    }
++
++    return fis_zero(m_path.back().position.distance_to_xz_sqr(m_corrected_dest_position));
+     //		b					= b && fis_zero(m_path.back().position.distance_to_xz_sqr(m_dest_position));
+-    return (b);
+ }
+ 
+ bool CDetailPathManager::valid(const Fvector& position) const { return (!!_valid(position)); }
+@@ -114,32 +118,73 @@ void CDetailPathManager::build_path(const xr_vector<u32>& level_path, u32 interm
+         if (failed())
+         {
+ #ifndef MASTER_GOLD
+-            Msg("! DetailPathManager has failed : from [%f,%f,%f] to [%f,%f,%f]",
+-                VPUSH(ai().level_graph().vertex_position(level_path.front())),
+-                VPUSH(ai().level_graph().vertex_position(level_path.back())));
++            if (!level_path.empty())
++                Msg("! DetailPathManager has failed : from [%f,%f,%f] to [%f,%f,%f]",
++                    VPUSH(ai().level_graph().vertex_position(level_path.front())),
++                    VPUSH(ai().level_graph().vertex_position(level_path.back())));
+ #endif // #ifndef MASTER_GOLD
+ #ifdef DEBUG
+-            Msg("! DetailPathManager has failed for object %s : from [%f,%f,%f] to [%f,%f,%f]",
+-                m_restricted_object ? m_restricted_object->object().cName().c_str() : "unknown",
+-                VPUSH(ai().level_graph().vertex_position(level_path.front())),
+-                VPUSH(ai().level_graph().vertex_position(level_path.back())));
+-            Msg("List of available velocities :");
+-            xr_vector<STravelParamsIndex>::const_iterator I = m_start_params.begin();
+-            xr_vector<STravelParamsIndex>::const_iterator E = m_start_params.end();
+-            for (; I != E; ++I)
+-                Msg("[%d] : [%f][%f]", (*I).index, (*I).linear_velocity, (*I).angular_velocity);
++            if (!level_path.empty())
++            {
++                Msg("! DetailPathManager has failed for object %s : from [%f,%f,%f] to [%f,%f,%f]",
++                    m_restricted_object ? m_restricted_object->object().cName().c_str() : "unknown",
++                    VPUSH(ai().level_graph().vertex_position(level_path.front())),
++                    VPUSH(ai().level_graph().vertex_position(level_path.back())));
++                Msg("List of available velocities :");
++                xr_vector<STravelParamsIndex>::const_iterator I = m_start_params.begin();
++                xr_vector<STravelParamsIndex>::const_iterator E = m_start_params.end();
++                for (; I != E; ++I)
++                    Msg("[%d] : [%f][%f]", (*I).index, (*I).linear_velocity, (*I).angular_velocity);
++            }
+ 
+ //			for (;;)
+ //				build_smooth_path(level_path,intermediate_index);
+ #endif
+         }
+ 
+-        if (valid())
++        if (m_path.empty())
++        {
++            PerformanceMetrics::RecordDetailPathFailure(
++                PerformanceMetrics::EDetailPathFailureReason::InvalidPathData);
++            const auto object_id = m_restricted_object ? m_restricted_object->object().ID() : 0;
++            if (PerformanceMetrics::ShouldLogDetailPathFailure(
++                    object_id, PerformanceMetrics::EDetailPathFailureReason::InvalidPathData))
++            {
++                Msg("[DETAIL_PATH_FAILURE] object_id=%u object=%s stage=path_validation "
++                    "reason=invalid_path_data rejection=detail path is empty",
++                    object_id, m_restricted_object ? m_restricted_object->object().cName().c_str() : "unknown");
++            }
++        }
++        else if (valid())
+         {
+             m_actuality = true;
+             m_current_travel_point = 0;
+             m_time_path_built = Device.dwTimeGlobal;
+         }
++        else
++        {
++            PerformanceMetrics::RecordDetailPathFailure(PerformanceMetrics::EDetailPathFailureReason::PathValidation);
++            const auto object_id = m_restricted_object ? m_restricted_object->object().ID() : 0;
++            if (PerformanceMetrics::ShouldLogDetailPathFailure(
++                    object_id, PerformanceMetrics::EDetailPathFailureReason::PathValidation))
++            {
++                Msg("[DETAIL_PATH_FAILURE] object_id=%u object=%s stage=path_validation "
++                    "reason=path_validation rejection=path endpoint does not match corrected destination",
++                    object_id, m_restricted_object ? m_restricted_object->object().cName().c_str() : "unknown");
++            }
++        }
++    }
++    else
++    {
++        PerformanceMetrics::RecordDetailPathFailure(PerformanceMetrics::EDetailPathFailureReason::InvalidInput);
++        const auto object_id = m_restricted_object ? m_restricted_object->object().ID() : 0;
++        if (PerformanceMetrics::ShouldLogDetailPathFailure(
++                object_id, PerformanceMetrics::EDetailPathFailureReason::InvalidInput))
++        {
++            Msg("[DETAIL_PATH_FAILURE] object_id=%u object=%s stage=init_build "
++                "reason=invalid_input rejection=start or destination position is invalid",
++                object_id, m_restricted_object ? m_restricted_object->object().cName().c_str() : "unknown");
++        }
+     }
+ }
+ 
+@@ -199,9 +244,16 @@ u32 CDetailPathManager::location_on_path(const CGameObject* object, float distan
+     return (path().back().vertex_id);
+ }
+ 
+-void CDetailPathManager::assign_angle(float& angle, const float start_yaw, const float dest_yaw, const bool positive,
++bool CDetailPathManager::assign_angle(float& angle, const float start_yaw, const float dest_yaw, const bool positive,
+     const EDirectionType direction_type, const bool start) const
+ {
++    if (!_valid(start_yaw) || !_valid(dest_yaw))
++    {
++        Msg("[PATH ANGLE DEBUG] INVALID YAW start_yaw=%a dest_yaw=%a",
++            static_cast<double>(start_yaw), static_cast<double>(dest_yaw));
++        return false;
++    }
++
+     if (positive)
+         if (dest_yaw >= start_yaw)
+             angle = dest_yaw - start_yaw;
+@@ -220,23 +272,180 @@ void CDetailPathManager::assign_angle(float& angle, const float start_yaw, const
+             angle = angle - PI_MUL_2;
+     }
+ 
+-    VERIFY(_valid(angle));
++    if (!_valid(angle))
++    {
++        Msg("[PATH ANGLE DEBUG] INVALID ANGLE");
++        Msg("[PATH ANGLE DEBUG] start_yaw=%a dest_yaw=%a",
++            static_cast<double>(start_yaw), static_cast<double>(dest_yaw));
++        Msg("[PATH ANGLE DEBUG] angle=%a positive=%d direction_type=%d start=%d",
++            static_cast<double>(angle), positive ? 1 : 0,
++            static_cast<int>(direction_type), start ? 1 : 0);
++        return false;
++    }
++
++    return true;
+ }
+ 
+-bool CDetailPathManager::compute_circles(STrajectoryPoint& point, SCirclePoint* circles)
++bool CDetailPathManager::compute_circles(STrajectoryPoint& point, SCirclePoint* circles, const char* endpoint)
+ {
++    const auto log_input_failure = [&](const char* condition, const bool direction_available,
++                                       const bool linear_velocity_available, const bool angular_velocity_available) {
++        Msg("[DETAIL_CIRCLE_DIAG] actor_id=%u actor=%s endpoint=%s condition=%s "
++            "position=[%a,%a] direction_available=%d direction=[%a,%a] "
++            "linear_velocity_available=%d linear_velocity=%a angular_velocity_available=%d angular_velocity=%a",
++            m_restricted_object ? m_restricted_object->object().ID() : 0,
++            m_restricted_object ? m_restricted_object->object().cName().c_str() : "unknown", endpoint, condition,
++            static_cast<double>(point.position.x), static_cast<double>(point.position.y),
++            direction_available ? 1 : 0,
++            static_cast<double>(direction_available ? point.direction.x : 0.f),
++            static_cast<double>(direction_available ? point.direction.y : 0.f),
++            linear_velocity_available ? 1 : 0,
++            static_cast<double>(linear_velocity_available ? point.linear_velocity : 0.f),
++            angular_velocity_available ? 1 : 0,
++            static_cast<double>(angular_velocity_available ? point.angular_velocity : 0.f));
++    };
++
++    if (!_valid(point.position))
++    {
++        log_input_failure("invalid_position", false, false, false);
++        return false;
++    }
++
++    if (!_valid(point.direction))
++    {
++        log_input_failure("invalid_direction", true, false, false);
++        return false;
++    }
++
++    if (!_valid(point.linear_velocity))
++    {
++        log_input_failure("invalid_linear_velocity", true, true, false);
++        return false;
++    }
++
++    if (!_valid(point.angular_velocity))
++    {
++        log_input_failure("invalid_angular_velocity", true, true, true);
++        return false;
++    }
++
+     if (fis_zero(point.angular_velocity))
+     {
++        log_input_failure("zero_angular_velocity", true, true, true);
+         VERIFY2(0, "point.angular_velocity is zero");
+         return false;
+     }
+ 
+     point.radius = _abs(point.linear_velocity) / point.angular_velocity;
+-    circles[0].radius = circles[1].radius = point.radius;
++
++    if (!_valid(point.radius))
++    {
++        Msg("[DETAIL_CIRCLE_DIAG] actor_id=%u actor=%s endpoint=%s condition=invalid_radius "
++            "position=[%a,%a] direction=[%a,%a] "
++            "linear_velocity=%a angular_velocity=%a abs_linear_velocity=%a radius=%a",
++            m_restricted_object ? m_restricted_object->object().ID() : 0,
++            m_restricted_object ? m_restricted_object->object().cName().c_str() : "unknown", endpoint,
++            static_cast<double>(point.position.x), static_cast<double>(point.position.y),
++            static_cast<double>(point.direction.x), static_cast<double>(point.direction.y),
++            static_cast<double>(point.linear_velocity), static_cast<double>(point.angular_velocity),
++            static_cast<double>(_abs(point.linear_velocity)), static_cast<double>(point.radius));
++        return false;
++    }
++
++    const float direction_squared = point.direction.square_magnitude();
++    if (fis_zero(direction_squared))
++    {
++        Msg("[DETAIL_CIRCLE_DIAG] actor_id=%u actor=%s endpoint=%s condition=zero_direction "
++            "position=[%a,%a] direction=[%a,%a] direction_squared=%a "
++            "linear_velocity=%a angular_velocity=%a abs_linear_velocity=%a radius=%a",
++            m_restricted_object ? m_restricted_object->object().ID() : 0,
++            m_restricted_object ? m_restricted_object->object().cName().c_str() : "unknown", endpoint,
++            static_cast<double>(point.position.x), static_cast<double>(point.position.y),
++            static_cast<double>(point.direction.x), static_cast<double>(point.direction.y),
++            static_cast<double>(direction_squared), static_cast<double>(point.linear_velocity),
++            static_cast<double>(point.angular_velocity), static_cast<double>(_abs(point.linear_velocity)),
++            static_cast<double>(point.radius));
++        return false;
++    }
++
+     VERIFY(fsimilar(point.direction.square_magnitude(), 1.f));
++    if (fis_zero(point.linear_velocity))
++    {
++        circles[0].center = circles[1].center = point.position;
++        circles[0].radius = circles[1].radius = 0.f;
++        return true;
++    }
++
++    if (fis_zero(point.radius))
++    {
++        Msg("[DETAIL_CIRCLE_DIAG] actor_id=%u actor=%s endpoint=%s condition=zero_radius "
++            "position=[%a,%a] direction=[%a,%a] "
++            "linear_velocity=%a angular_velocity=%a abs_linear_velocity=%a radius=%a",
++            m_restricted_object ? m_restricted_object->object().ID() : 0,
++            m_restricted_object ? m_restricted_object->object().cName().c_str() : "unknown", endpoint,
++            static_cast<double>(point.position.x), static_cast<double>(point.position.y),
++            static_cast<double>(point.direction.x), static_cast<double>(point.direction.y),
++            static_cast<double>(point.linear_velocity), static_cast<double>(point.angular_velocity),
++            static_cast<double>(_abs(point.linear_velocity)), static_cast<double>(point.radius));
++        return false;
++    }
++
++    circles[0].radius = circles[1].radius = point.radius;
+     circles[0].center.x = point.direction.y * point.radius + point.position.x;
+     circles[0].center.y = -point.direction.x * point.radius + point.position.y;
+     circles[1].center.x = -point.direction.y * point.radius + point.position.x;
+     circles[1].center.y = point.direction.x * point.radius + point.position.y;
++
++    const auto log_geometry_failure = [&](const char* condition) {
++        const float center0_dx = circles[0].center.x - point.position.x;
++        const float center0_dy = circles[0].center.y - point.position.y;
++        const float center1_dx = circles[1].center.x - point.position.x;
++        const float center1_dy = circles[1].center.y - point.position.y;
++        const float center0_distance_squared = center0_dx * center0_dx + center0_dy * center0_dy;
++        const float center1_distance_squared = center1_dx * center1_dx + center1_dy * center1_dy;
++
++        Msg("[DETAIL_CIRCLE_DIAG] actor_id=%u actor=%s endpoint=%s condition=%s "
++            "position=[%a,%a] direction=[%a,%a] direction_squared=%a "
++            "linear_velocity=%a angular_velocity=%a radius=%a "
++            "circle0_center=[%a,%a] circle0_radius=%a center0_delta=[%a,%a] center0_distance_squared=%a "
++            "circle1_center=[%a,%a] circle1_radius=%a center1_delta=[%a,%a] center1_distance_squared=%a",
++            m_restricted_object ? m_restricted_object->object().ID() : 0,
++            m_restricted_object ? m_restricted_object->object().cName().c_str() : "unknown", endpoint, condition,
++            static_cast<double>(point.position.x), static_cast<double>(point.position.y),
++            static_cast<double>(point.direction.x), static_cast<double>(point.direction.y),
++            static_cast<double>(direction_squared), static_cast<double>(point.linear_velocity),
++            static_cast<double>(point.angular_velocity), static_cast<double>(point.radius),
++            static_cast<double>(circles[0].center.x), static_cast<double>(circles[0].center.y),
++            static_cast<double>(circles[0].radius), static_cast<double>(center0_dx),
++            static_cast<double>(center0_dy), static_cast<double>(center0_distance_squared),
++            static_cast<double>(circles[1].center.x), static_cast<double>(circles[1].center.y),
++            static_cast<double>(circles[1].radius), static_cast<double>(center1_dx),
++            static_cast<double>(center1_dy), static_cast<double>(center1_distance_squared));
++    };
++
++    if (!_valid(circles[0].center))
++    {
++        log_geometry_failure("invalid_circle0_center");
++        return false;
++    }
++
++    if (!_valid(circles[1].center))
++    {
++        log_geometry_failure("invalid_circle1_center");
++        return false;
++    }
++
++    if (!_valid(circles[0].radius))
++    {
++        log_geometry_failure("invalid_circle0_radius");
++        return false;
++    }
++
++    if (!_valid(circles[1].radius))
++    {
++        log_geometry_failure("invalid_circle1_radius");
++        return false;
++    }
++
+     return true;
+ }
+diff --git a/src/xrGame/detail_path_manager.h b/src/xrGame/detail_path_manager.h
+index 2b0a33696bf22907a6cbb2ba04b08e99ab36947b..5776eec2a1e5e60310e34c7a33df8549cb9056a3 100644
+--- a/src/xrGame/detail_path_manager.h
++++ b/src/xrGame/detail_path_manager.h
+@@ -8,11 +8,14 @@
+ 
+ #pragma once
+ 
++#include <atomic>
++
+ #include "restricted_object.h"
+ #include "detail_path_manager_space.h"
+ #include "xrCore/Containers/AssociativeVector.hpp"
+ #include "xrCore/_vector2.h"
+ #include "xrCommon/xr_vector.h"
++#include "xrEngine/Stats.h"
+ 
+ using namespace DetailPathManager;
+ 
+@@ -99,6 +102,8 @@ private:
+ private:
+     bool m_actuality;
+     bool m_failed;
++    std::atomic<u32> m_ab_fallback_requests{0};
++    std::atomic<u32> m_ab_fallback_calls{0};
+     EDetailPathType m_path_type;
+ 
+ private:
+@@ -139,9 +144,9 @@ private:
+         const STravelPoint& point11);
+     IC bool check_mask(u32 mask, u32 test) const;
+     IC void adjust_point(const Fvector2& source, float yaw, float magnitude, Fvector2& dest) const;
+-    void assign_angle(float& angle, const float start_yaw, const float dest_yaw, const bool positive,
++    bool assign_angle(float& angle, const float start_yaw, const float dest_yaw, const bool positive,
+         const EDirectionType direction_type, const bool start = true) const;
+-    bool compute_circles(STrajectoryPoint& point, SCirclePoint* circles);
++    bool compute_circles(STrajectoryPoint& point, SCirclePoint* circles, const char* endpoint);
+     bool compute_tangent(const STrajectoryPoint& start, const SCirclePoint& start_circle, const STrajectoryPoint& dest,
+         const SCirclePoint& dest_circle, SCirclePoint* tangents, const EDirectionType direction_type);
+     bool build_circle_trajectory(
+@@ -163,7 +168,8 @@ private:
+     bool init_build(const xr_vector<u32>& level_path, u32 intermediate_index, STrajectoryPoint& start,
+         STrajectoryPoint& dest, u32& straight_line_index, u32& straight_line_index_negative);
+     bool fill_key_points(
+-        const xr_vector<u32>& level_path, u32 intermediate_index, STrajectoryPoint& start, STrajectoryPoint& dest);
++        const xr_vector<u32>& level_path, u32 intermediate_index, STrajectoryPoint& start, STrajectoryPoint& dest,
++        PerformanceMetrics::EDetailPathFailureReason& failure_reason);
+     void add_patrol_point();
+     void postprocess_key_points(const xr_vector<u32>& level_path, u32 intermediate_index, STrajectoryPoint& start,
+         STrajectoryPoint& dest, xr_vector<STravelParamsIndex>& finish_params, const u32 straight_line_index,
+@@ -199,6 +205,8 @@ public:
+     IC bool actual() const;
+     IC void make_inactual();
+     IC bool failed() const;
++    IC u32 ab_fallback_requests() const;
++    IC u32 ab_fallback_calls() const;
+     IC bool completed(const Fvector& position, bool bRealCompleted, const u32& travel_point_point_index) const;
+     IC bool completed(const Fvector& position, bool bRealCompleted = true) const;
+     bool valid(const Fvector& position) const;
+diff --git a/src/xrGame/detail_path_manager_inline.h b/src/xrGame/detail_path_manager_inline.h
+index 19f78db973c790069e67da105c1aef5dd71dadfe..55d05707bb0e9769a80a62ce3bcb20e87a053e02 100644
+--- a/src/xrGame/detail_path_manager_inline.h
++++ b/src/xrGame/detail_path_manager_inline.h
+@@ -11,6 +11,11 @@
+ IC bool CDetailPathManager::actual() const { return (m_actuality); }
+ IC void CDetailPathManager::make_inactual() { m_actuality = false; }
+ IC bool CDetailPathManager::failed() const { return (m_failed); }
++IC u32 CDetailPathManager::ab_fallback_requests() const
++{
++    return m_ab_fallback_requests.load(std::memory_order_relaxed);
++}
++IC u32 CDetailPathManager::ab_fallback_calls() const { return m_ab_fallback_calls.load(std::memory_order_relaxed); }
+ IC bool CDetailPathManager::completed(
+     const Fvector& position, bool bRealCompleted, const u32& travel_point_point_index) const
+ {
+diff --git a/src/xrGame/detail_path_manager_smooth.cpp b/src/xrGame/detail_path_manager_smooth.cpp
+index f4b4115406351ed258cbce2e255887129fd52442..be37d06ac112cd9b558be3cd9f4516c8b08e6442 100644
+--- a/src/xrGame/detail_path_manager_smooth.cpp
++++ b/src/xrGame/detail_path_manager_smooth.cpp
+@@ -8,12 +8,97 @@
+ 
+ #include "StdAfx.h"
+ #include "detail_path_manager.h"
++#include "detail_path_ab_test.h"
++#include "Level.h"
+ #include "ai_space.h"
++#include "restricted_object.h"
++#include "space_restriction_manager.h"
+ #include "xrEngine/profiler.h"
+ #include "xrAICore/Navigation/level_graph.h"
++#include "CustomMonster.h"
++
++namespace
++{
++const char* detail_path_failure_name(PerformanceMetrics::EDetailPathFailureReason reason)
++{
++    using PerformanceMetrics::EDetailPathFailureReason;
++    switch (reason)
++    {
++    case EDetailPathFailureReason::InvalidInput: return "invalid_input";
++    case EDetailPathFailureReason::InvalidPathData: return "invalid_path_data";
++    case EDetailPathFailureReason::InitBuildNoMovementParams: return "init_build_no_movement_params";
++    case EDetailPathFailureReason::KeyPointNoProgress: return "key_point_no_progress";
++    case EDetailPathFailureReason::KeyPointDestinationNotVisible: return "key_point_destination_not_visible";
++    case EDetailPathFailureReason::FallbackNoVelocity: return "fallback_no_velocity";
++    case EDetailPathFailureReason::FallbackInvalidVertex: return "fallback_invalid_vertex";
++    case EDetailPathFailureReason::FallbackInvalidPath: return "fallback_invalid_path";
++    case EDetailPathFailureReason::FallbackRestrictedVertex: return "fallback_restricted_vertex";
++    case EDetailPathFailureReason::CircleConstruction: return "circle_construction";
++    case EDetailPathFailureReason::TangentConstruction: return "tangent_construction";
++    case EDetailPathFailureReason::TrajectoryConstruction: return "trajectory_construction";
++    case EDetailPathFailureReason::SmoothPathCandidatesExhausted: return "smooth_path_candidates_exhausted";
++    case EDetailPathFailureReason::PathValidation: return "path_validation";
++    case EDetailPathFailureReason::Count: break;
++    }
++
++    return "unknown";
++}
++
++void log_restriction_membership(CRestrictedObject* object, const char* type, shared_str restrictions,
++    bool inside_rejects, u32 start_vertex_id, u32 rejected_vertex_id, u32 destination_vertex_id)
++{
++    if (!object || !restrictions.size())
++        return;
++
++    string256 restriction_name;
++    for (u32 i = 0, count = _GetItemCount(restrictions.c_str()); i < count; ++i)
++    {
++        shared_str name(_GetItem(restrictions.c_str(), i, restriction_name));
++        auto restriction = Level().space_restriction_manager().restriction(name);
++        if (!restriction)
++        {
++            Msg("[DETAIL_PATH_RESTRICTION] object_id=%u object=%s type=%s name=%s status=unavailable",
++                object->object().ID(), object->object().cName().c_str(), type, name.c_str());
++            continue;
++        }
++
++        const bool partially_inside = inside_rejects;
++        const bool start_inside = restriction->inside(start_vertex_id, partially_inside, EPS_L);
++        const bool rejected_inside = restriction->inside(rejected_vertex_id, partially_inside, EPS_L);
++        const bool destination_inside = restriction->inside(destination_vertex_id, partially_inside, EPS_L);
++        const bool rejects_vertex = inside_rejects ? rejected_inside : !rejected_inside;
++
++        Msg("[DETAIL_PATH_RESTRICTION] object_id=%u object=%s type=%s name=%s start_vertex=%u start_inside=%d "
++            "rejected_vertex=%u rejected_inside=%d destination_vertex=%u destination_inside=%d rejects_vertex=%d",
++            object->object().ID(), object->object().cName().c_str(), type, name.c_str(), start_vertex_id,
++            start_inside, rejected_vertex_id, rejected_inside, destination_vertex_id, destination_inside,
++            rejects_vertex);
++    }
++}
++
++void record_detail_path_failure(CRestrictedObject* restricted_object,
++    PerformanceMetrics::EDetailPathFailureReason reason, const char* stage, const char* rejection)
++{
++    PerformanceMetrics::RecordDetailPathFailure(reason);
++    if (!restricted_object)
++    {
++        if (PerformanceMetrics::ShouldLogDetailPathFailure(0, reason))
++            Msg("[DETAIL_PATH_FAILURE] object_id=0 object=unknown stage=%s reason=%s rejection=%s", stage,
++                detail_path_failure_name(reason), rejection);
++        return;
++    }
++
++    CCustomMonster& object = restricted_object->object();
++    const auto object_id = object.ID();
++    if (PerformanceMetrics::ShouldLogDetailPathFailure(object_id, reason))
++    {
++        Msg("[DETAIL_PATH_FAILURE] object_id=%u object=%s stage=%s reason=%s rejection=%s", object_id,
++            object.cName().c_str(), stage, detail_path_failure_name(reason), rejection);
++    }
++}
++}
+ 
+ #ifdef DEBUG
+-#include "CustomMonster.h"
+ extern bool show_restrictions(CRestrictedObject* object);
+ #endif
+ 
+@@ -60,6 +145,9 @@ bool CDetailPathManager::compute_tangent(const STrajectoryPoint& start, const SC
+     if (fis_zero(direction.square_magnitude()))
+         direction = start.direction;
+ 
++    if (!_valid(direction) || fis_zero(direction.square_magnitude()))
++        return false;
++
+     start_yaw = direction.getH();
+     start_yaw = start_yaw >= 0.f ? start_yaw : start_yaw + PI_MUL_2;
+     start_cp = start.direction.crossproduct(direction);
+@@ -69,13 +157,64 @@ bool CDetailPathManager::compute_tangent(const STrajectoryPoint& start, const SC
+     if (fis_zero(direction.square_magnitude()))
+         direction = dest.direction;
+ 
++    if (!_valid(direction.x) || !_valid(direction.y) ||
++        !_valid(start.position.x) || !_valid(start.position.y) ||
++        !_valid(start_circle.center.x) || !_valid(start_circle.center.y) ||
++        !_valid(start_circle.radius) ||
++        !_valid(start.direction.x) || !_valid(start.direction.y) ||
++        !_valid(start.linear_velocity) || !_valid(start.angular_velocity) ||
++        !_valid(dest.position.x) || !_valid(dest.position.y) ||
++        !_valid(dest_circle.center.x) || !_valid(dest_circle.center.y) ||
++        !_valid(dest_circle.radius) ||
++        !_valid(dest.direction.x) || !_valid(dest.direction.y) ||
++        !_valid(dest.linear_velocity) || !_valid(dest.angular_velocity))
++    {
++        Msg("[PATH TANGENT DEBUG] INVALID TRAJECTORY DATA");
++        Msg("[PATH TANGENT DEBUG] start.position=(%a,%a)",
++            static_cast<double>(start.position.x),
++            static_cast<double>(start.position.y));
++        Msg("[PATH TANGENT DEBUG] start.circle=(%a,%a) radius=%a",
++            static_cast<double>(start_circle.center.x),
++            static_cast<double>(start_circle.center.y),
++            static_cast<double>(start_circle.radius));
++        Msg("[PATH TANGENT DEBUG] start.direction=(%a,%a)",
++            static_cast<double>(start.direction.x),
++            static_cast<double>(start.direction.y));
++        Msg("[PATH TANGENT DEBUG] INVALID DEST DATA");
++        Msg("[PATH TANGENT DEBUG] dest.position=(%a,%a)",
++            static_cast<double>(dest.position.x),
++            static_cast<double>(dest.position.y));
++        Msg("[PATH TANGENT DEBUG] circle.center=(%a,%a) radius=%a",
++            static_cast<double>(dest_circle.center.x),
++            static_cast<double>(dest_circle.center.y),
++            static_cast<double>(dest_circle.radius));
++        Msg("[PATH TANGENT DEBUG] dest.direction=(%a,%a)",
++            static_cast<double>(dest.direction.x),
++            static_cast<double>(dest.direction.y));
++        Msg("[PATH TANGENT DEBUG] direction=(%a,%a)",
++            static_cast<double>(direction.x),
++            static_cast<double>(direction.y));
++        Msg("[PATH TANGENT DEBUG] linear_velocity=%a angular_velocity=%a",
++            static_cast<double>(dest.linear_velocity),
++            static_cast<double>(dest.angular_velocity));
++        return false;
++    }
++
++    if (fis_zero(direction.square_magnitude()))
++        return false;
++
+     dest_yaw = direction.getH();
+     dest_yaw = dest_yaw >= 0.f ? dest_yaw : dest_yaw + PI_MUL_2;
+     dest_cp = dest.direction.crossproduct(direction);
++    if (!_valid(start_yaw) || !_valid(start_cp) || !_valid(dest_yaw) || !_valid(dest_cp))
++        return false;
+ 
+     // direction from the first circle to the second one
+     direction.sub(dest_circle.center, start_circle.center);
+-    yaw1 = direction.getH();
++    if (!_valid(direction))
++        return false;
++
++    yaw1 = fis_zero(direction.square_magnitude()) ? 0.f : direction.getH();
+     yaw1 = yaw2 = yaw1 >= 0.f ? yaw1 : yaw1 + PI_MUL_2;
+ 
+     if (start_cp * dest_cp >= 0.f)
+@@ -89,9 +228,15 @@ bool CDetailPathManager::compute_tangent(const STrajectoryPoint& start, const SC
+                 tangents[0] = tangents[1] = start_circle;
+                 adjust_point(start_circle.center, dest_yaw, start_circle.radius, tangents[0].point);
+                 if (start_cp >= 0.f)
+-                    assign_angle(tangents[0].angle, start_yaw, dest_yaw, true, direction_type);
++                {
++                    if (!assign_angle(tangents[0].angle, start_yaw, dest_yaw, true, direction_type))
++                        return false;
++                }
+                 else
+-                    assign_angle(tangents[0].angle, start_yaw, dest_yaw, false, direction_type);
++                {
++                    if (!assign_angle(tangents[0].angle, start_yaw, dest_yaw, false, direction_type))
++                        return false;
++                }
+ 
+                 tangents[1].point = tangents[0].point;
+                 tangents[1].angle = 0.f;
+@@ -104,6 +249,9 @@ bool CDetailPathManager::compute_tangent(const STrajectoryPoint& start, const SC
+         {
+             // distance between circle centers
+             distance = start_circle.center.distance_to(dest_circle.center);
++            if (!_valid(distance) || fis_zero(distance))
++                return false;
++
+             // radius difference
+             float r_diff = start_circle.radius - dest_circle.radius;
+             float r_diff_abs = _abs(r_diff);
+@@ -119,6 +267,9 @@ bool CDetailPathManager::compute_tangent(const STrajectoryPoint& start, const SC
+     else
+     {
+         distance = start_circle.center.distance_to(dest_circle.center);
++        if (!_valid(distance) || fis_zero(distance))
++            return false;
++
+         // so, our tangents are inside (crossing)
+         if ((start_circle.radius + dest_circle.radius > distance) &&
+             !fsimilar(start_circle.radius + dest_circle.radius, distance, EPS_S))
+@@ -135,6 +286,38 @@ bool CDetailPathManager::compute_tangent(const STrajectoryPoint& start, const SC
+     tangents[0] = start_circle;
+     tangents[1] = dest_circle;
+ 
++    const bool start_is_point = fis_zero(start_circle.radius);
++    const bool dest_is_point = fis_zero(dest_circle.radius);
++    const auto assign_point_circle_angles = [&]() {
++        if (!start_is_point && !dest_is_point)
++            return true;
++
++        Fvector2 tangent_direction;
++        tangent_direction.sub(tangents[1].point, tangents[0].point);
++        if (!_valid(tangent_direction) || !_valid(tangent_direction.square_magnitude()))
++            return false;
++
++        if (fis_zero(tangent_direction.square_magnitude()))
++        {
++            if (start_is_point)
++                tangents[0].angle = 0.f;
++            if (dest_is_point)
++                tangents[1].angle = 0.f;
++            return true;
++        }
++
++        float tangent_yaw = tangent_direction.getH();
++        tangent_yaw = tangent_yaw >= 0.f ? tangent_yaw : tangent_yaw + PI_MUL_2;
++        if (start_is_point &&
++            !assign_angle(tangents[0].angle, start_yaw, tangent_yaw, start_cp >= 0.f, direction_type))
++            return false;
++        if (dest_is_point && !assign_angle(
++                tangents[1].angle, dest_yaw, tangent_yaw, dest_cp >= 0.f, direction_type, false))
++            return false;
++
++        return true;
++    };
++
+     // compute external tangent points
+     adjust_point(start_circle.center, yaw1 + alpha, start_circle.radius, tangents[0].point);
+     adjust_point(dest_circle.center, yaw2 + alpha, dest_circle.radius, tangents[1].point);
+@@ -142,20 +325,28 @@ bool CDetailPathManager::compute_tangent(const STrajectoryPoint& start, const SC
+     if (coincide_directions(
+             start_circle.center, tangents[0].point, start_cp, dest_circle.center, tangents[1].point, dest_cp))
+     {
+-        assign_angle(tangents[0].angle, start_yaw, yaw1 + alpha < PI_MUL_2 ? yaw1 + alpha : yaw1 + alpha - PI_MUL_2,
+-            start_cp >= 0, direction_type);
+-        assign_angle(tangents[1].angle, dest_yaw, yaw2 + alpha < PI_MUL_2 ? yaw2 + alpha : yaw2 + alpha - PI_MUL_2,
+-            dest_cp >= 0, direction_type, false);
++        if (!assign_angle(tangents[0].angle, start_yaw,
++                yaw1 + alpha < PI_MUL_2 ? yaw1 + alpha : yaw1 + alpha - PI_MUL_2, start_cp >= 0, direction_type))
++            return false;
++        if (!assign_angle(tangents[1].angle, dest_yaw,
++                yaw2 + alpha < PI_MUL_2 ? yaw2 + alpha : yaw2 + alpha - PI_MUL_2, dest_cp >= 0, direction_type, false))
++            return false;
++        if (!assign_point_circle_angles())
++            return false;
+         return (true);
+     }
+ 
+     // compute external tangent points
+     adjust_point(start_circle.center, yaw1 - alpha, start_circle.radius, tangents[0].point);
+     adjust_point(dest_circle.center, yaw2 - alpha, dest_circle.radius, tangents[1].point);
+-    assign_angle(tangents[0].angle, start_yaw, yaw1 - alpha >= 0.f ? yaw1 - alpha : yaw1 - alpha + PI_MUL_2,
+-        start_cp >= 0, direction_type);
+-    assign_angle(tangents[1].angle, dest_yaw, yaw2 - alpha >= 0.f ? yaw2 - alpha : yaw2 - alpha + PI_MUL_2,
+-        dest_cp >= 0, direction_type, false);
++    if (!assign_angle(tangents[0].angle, start_yaw,
++            yaw1 - alpha >= 0.f ? yaw1 - alpha : yaw1 - alpha + PI_MUL_2, start_cp >= 0, direction_type))
++        return false;
++    if (!assign_angle(tangents[1].angle, dest_yaw,
++            yaw2 - alpha >= 0.f ? yaw2 - alpha : yaw2 - alpha + PI_MUL_2, dest_cp >= 0, direction_type, false))
++        return false;
++    if (!assign_point_circle_angles())
++        return false;
+ 
+     return (true);
+ }
+@@ -311,10 +502,20 @@ bool CDetailPathManager::build_trajectory(STrajectoryPoint& start, STrajectoryPo
+         for (u32 i = 0; i < tangent_count; ++i)
+         {
+             dist[i].index = i;
++            dist[i].time = flt_max;
++
++            if (!_valid(tangents[i][0].angle) || !_valid(tangents[i][1].angle) ||
++                !_valid(tangents[i][0].point) || !_valid(tangents[i][1].point) ||
++                !_valid(start.angular_velocity) || !_valid(dest.angular_velocity))
++                continue;
++
+             dist[i].time = _abs(tangents[i][0].angle) / start.angular_velocity +
+                 _abs(tangents[i][1].angle) / dest.angular_velocity +
+                 tangents[i][0].point.distance_to(tangents[i][1].point) *
+                     (fis_zero(straight_velocity) ? 0 : 1.f / straight_velocity);
++
++            if (!_valid(dist[i].time))
++                dist[i].time = flt_max;
+         }
+     }
+ 
+@@ -343,11 +544,19 @@ bool CDetailPathManager::compute_trajectory(STrajectoryPoint& start, STrajectory
+     const EDirectionType direction_type)
+ {
+     SCirclePoint start_circles[2], dest_circles[2];
+-    if (!compute_circles(start, start_circles))
++    if (!compute_circles(start, start_circles, "start"))
++    {
++        record_detail_path_failure(m_restricted_object, PerformanceMetrics::EDetailPathFailureReason::CircleConstruction,
++            "trajectory", "start turning-circle construction failed");
+         return false;
++    }
+ 
+-    if (!compute_circles(dest, dest_circles))
++    if (!compute_circles(dest, dest_circles, "destination"))
++    {
++        record_detail_path_failure(m_restricted_object, PerformanceMetrics::EDetailPathFailureReason::CircleConstruction,
++            "trajectory", "destination turning-circle construction failed");
+         return false;
++    }
+ 
+     u32 tangent_count = 0;
+     SCirclePoint tangent_points[4][2];
+@@ -367,7 +576,21 @@ bool CDetailPathManager::compute_trajectory(STrajectoryPoint& start, STrajectory
+                 ++tangent_count;
+             }
+ 
+-    return (build_trajectory(start, dest, tangent_points, tangent_count, path, time, velocity1, velocity2, velocity3));
++    if (!tangent_count)
++    {
++        record_detail_path_failure(m_restricted_object, PerformanceMetrics::EDetailPathFailureReason::TangentConstruction,
++            "trajectory", "no valid tangent pair passed construction and vertex checks");
++        return false;
++    }
++
++    if (!build_trajectory(start, dest, tangent_points, tangent_count, path, time, velocity1, velocity2, velocity3))
++    {
++        record_detail_path_failure(m_restricted_object, PerformanceMetrics::EDetailPathFailureReason::TrajectoryConstruction,
++            "trajectory", "all candidate circle-line trajectories failed level-graph validation");
++        return false;
++    }
++
++    return true;
+ }
+ 
+ bool CDetailPathManager::compute_path(STrajectoryPoint& _start, STrajectoryPoint& _dest,
+@@ -437,6 +660,12 @@ bool CDetailPathManager::compute_path(STrajectoryPoint& _start, STrajectoryPoint
+ 
+ void CDetailPathManager::validate_vertex_position(STrajectoryPoint& point) const
+ {
++    if (!_valid(point.position))
++        point.position.set(0.f, 0.f);
++
++    if (!ai().level_graph().valid_vertex_id(point.vertex_id))
++        point.vertex_id = 0;
++
+     if (ai().level_graph().valid_vertex_position(ai().level_graph().v3d(point.position)) &&
+         ai().level_graph().inside(point.vertex_id, point.position))
+         return;
+@@ -468,6 +697,9 @@ bool CDetailPathManager::init_build(const xr_vector<u32>& level_path, u32 interm
+     start.direction = ai().level_graph().v2d(m_start_direction);
+     start.vertex_id = level_path.front();
+ 
++    if (!_valid(start.position))
++        start.position.set(0.f, 0.f);
++
+     validate_vertex_position(start);
+ 
+     dest.position = ai().level_graph().v2d(m_dest_position);
+@@ -477,17 +709,20 @@ bool CDetailPathManager::init_build(const xr_vector<u32>& level_path, u32 interm
+         dest.direction.set(0.f, 1.f);
+     dest.vertex_id = level_path.back();
+ 
++    if (!_valid(dest.position))
++        dest.position.set(0.f, 0.f);
++
+     validate_vertex_position(dest);
+     m_corrected_dest_position.x = dest.position.x;
+     m_corrected_dest_position.y = ai().level_graph().vertex_plane_y(dest.vertex_id, dest.position.x, dest.position.y);
+     m_corrected_dest_position.z = dest.position.y;
+ 
+-    if (start.direction.square_magnitude() < EPS_L)
++    if (!_valid(start.direction) || start.direction.square_magnitude() < EPS_L)
+         start.direction.set(0.f, 1.f);
+     else
+         start.direction.normalize();
+ 
+-    if (dest.direction.square_magnitude() < EPS_L)
++    if (!_valid(dest.direction) || dest.direction.square_magnitude() < EPS_L)
+         dest.direction.set(0.f, 1.f);
+     else
+         dest.direction.normalize();
+@@ -535,7 +770,8 @@ bool CDetailPathManager::init_build(const xr_vector<u32>& level_path, u32 interm
+ }
+ 
+ bool CDetailPathManager::fill_key_points(
+-    const xr_vector<u32>& level_path, u32 intermediate_index, STrajectoryPoint& start, STrajectoryPoint& dest)
++    const xr_vector<u32>& level_path, u32 intermediate_index, STrajectoryPoint& start, STrajectoryPoint& dest,
++    PerformanceMetrics::EDetailPathFailureReason& failure_reason)
+ {
+     STravelPoint start_point;
+     start_point.vertex_id = start.vertex_id;
+@@ -567,7 +803,10 @@ bool CDetailPathManager::fill_key_points(
+         if (i >= m - 1)
+         {
+             if (i <= _i)
++            {
++                failure_reason = PerformanceMetrics::EDetailPathFailureReason::KeyPointNoProgress;
+                 return (false);
++            }
+             _i = i;
+             m_key_points.push_back(start_point);
+             if (i == n)
+@@ -579,7 +818,10 @@ bool CDetailPathManager::fill_key_points(
+                     break;
+                 }
+                 else
++                {
++                    failure_reason = PerformanceMetrics::EDetailPathFailureReason::KeyPointDestinationNotVisible;
+                     return (false);
++                }
+             }
+             start_point.vertex_id = level_path[_i];
+             start_point.position = ai().level_graph().v2d(ai().level_graph().vertex_position(start_point.vertex_id));
+@@ -690,6 +932,9 @@ void CDetailPathManager::build_path_via_key_points(STrajectoryPoint& start, STra
+             straight_line_index, straight_line_index_negative);
+         if (!succeed)
+         {
++            record_detail_path_failure(m_restricted_object,
++                PerformanceMetrics::EDetailPathFailureReason::SmoothPathCandidatesExhausted, "key_point_smoothing",
++                "compute_path exhausted available velocity and trajectory candidates");
+             m_path.clear();
+             return;
+         }
+@@ -728,6 +973,9 @@ void CDetailPathManager::build_path_via_key_points(STrajectoryPoint& start, STra
+         !compute_path(
+             s, dest, &m_path, m_start_params, finish_params, straight_line_index, straight_line_index_negative))
+     {
++        record_detail_path_failure(m_restricted_object,
++            PerformanceMetrics::EDetailPathFailureReason::SmoothPathCandidatesExhausted, "key_point_smoothing",
++            "final compute_path exhausted available velocity and trajectory candidates");
+         m_path.clear();
+         return;
+     }
+@@ -830,12 +1078,351 @@ void CDetailPathManager::build_smooth_path(const xr_vector<u32>& level_path, u32
+     u32 straight_line_index, straight_line_index_negative;
+     STrajectoryPoint start, dest;
+ 
++    if (level_path.empty() || intermediate_index >= level_path.size())
++    {
++        record_detail_path_failure(m_restricted_object, PerformanceMetrics::EDetailPathFailureReason::InvalidInput,
++            "init_build", "level path is empty or intermediate index is out of range");
++        return;
++    }
++
+     if (!init_build(level_path, intermediate_index, start, dest, straight_line_index, straight_line_index_negative))
++    {
++        record_detail_path_failure(m_restricted_object,
++            PerformanceMetrics::EDetailPathFailureReason::InitBuildNoMovementParams, "init_build",
++            "no movement parameters match the active velocity mask");
+         return;
++    }
+ 
+     VERIFY(!level_path.empty());
+     m_dest_vertex_id = level_path.back();
+ 
++    xr_vector<STravelPoint> visible_key_points;
++    bool visible_key_points_valid = false;
++
++    auto build_graph_path_fallback = [&]() {
++        u32 fallback_velocity = u32(-1);
++        for (const STravelParamsIndex& params : m_start_params)
++        {
++            if ((params.index == straight_line_index) && _valid(params.linear_velocity) &&
++                (params.linear_velocity > EPS_L))
++            {
++                fallback_velocity = params.index;
++                break;
++            }
++        }
++        if (fallback_velocity == u32(-1))
++        {
++            for (const STravelParamsIndex& params : m_start_params)
++            {
++                if (_valid(params.linear_velocity) && (params.linear_velocity > EPS_L))
++                {
++                    fallback_velocity = params.index;
++                    break;
++                }
++            }
++        }
++        if (fallback_velocity == u32(-1))
++        {
++            record_detail_path_failure(m_restricted_object,
++                PerformanceMetrics::EDetailPathFailureReason::FallbackNoVelocity, "graph_fallback",
++                "no positive finite velocity is available");
++            return false;
++        }
++
++        if (level_path.empty() ||
++            !ai().level_graph().valid_vertex_id(start.vertex_id) ||
++            !ai().level_graph().valid_vertex_id(dest.vertex_id))
++        {
++            record_detail_path_failure(m_restricted_object,
++                PerformanceMetrics::EDetailPathFailureReason::FallbackInvalidPath, "graph_fallback",
++                "level path is empty or an endpoint vertex is invalid");
++            return false;
++        }
++
++        m_path.clear();
++        auto append_path_point = [&](u32 vertex_id, const Fvector& position) {
++            STravelPathPoint point{};
++            point.position = position;
++            point.vertex_id = vertex_id;
++            point.velocity = fallback_velocity;
++            m_path.push_back(point);
++        };
++
++        Fvector start_position = ai().level_graph().v3d(start.position);
++        start_position.y =
++            ai().level_graph().vertex_plane_y(start.vertex_id, start.position.x, start.position.y);
++        append_path_point(start.vertex_id, start_position);
++
++        const u32 path_size = static_cast<u32>(level_path.size());
++        for (u32 i = 1; i < path_size; ++i)
++        {
++            const u32 vertex_id = level_path[i];
++            if (!ai().level_graph().valid_vertex_id(vertex_id))
++            {
++                PerformanceMetrics::RecordDetailPathFailure(
++                    PerformanceMetrics::EDetailPathFailureReason::FallbackInvalidVertex);
++                const u32 object_id = m_restricted_object ? m_restricted_object->object().ID() : 0;
++                if (PerformanceMetrics::ShouldLogDetailPathFailure(
++                        object_id, PerformanceMetrics::EDetailPathFailureReason::FallbackInvalidVertex))
++                {
++                    Msg("[DETAIL_PATH_FAILURE] object_id=%u object=%s stage=graph_fallback "
++                        "reason=fallback_invalid_vertex path_index=%u vertex_id=%u position=unavailable "
++                        "graph_mask_accessible=unavailable object_accessible=unavailable out_restrictions=%s "
++                        "in_restrictions=%s",
++                        object_id, m_restricted_object ? m_restricted_object->object().cName().c_str() : "unknown",
++                        i, vertex_id,
++                        m_restricted_object ? m_restricted_object->out_restrictions().c_str() : "",
++                        m_restricted_object ? m_restricted_object->in_restrictions().c_str() : "");
++                }
++                m_path.clear();
++                return false;
++            }
++
++            append_path_point(vertex_id, ai().level_graph().vertex_position(vertex_id));
++        }
++
++        append_path_point(dest.vertex_id, m_corrected_dest_position);
++
++        if (m_path.size() < 2)
++        {
++            record_detail_path_failure(m_restricted_object,
++                PerformanceMetrics::EDetailPathFailureReason::FallbackInvalidPath, "graph_fallback",
++                "fallback generated fewer than two path points");
++            m_path.clear();
++            return false;
++        }
++
++        if (m_restricted_object)
++        {
++            struct SInRestrictionExitState
++            {
++                SpaceRestrictionHolder::CBaseRestrictionPtr restriction;
++                bool start_inside;
++                bool exited;
++            };
++
++            auto path_is_accessible = [&](const xr_vector<STravelPathPoint>& path, u32& rejected_path_index) {
++                xr_vector<SInRestrictionExitState> in_restriction_exit_states;
++                const shared_str in_restrictions = m_restricted_object->in_restrictions();
++                const shared_str out_restrictions = m_restricted_object->out_restrictions();
++                const auto out_restriction = Level().space_restriction_manager().restriction(out_restrictions);
++                bool can_exit_in_restrictions = false;
++                bool in_restrictions_initialized = true;
++                string256 restriction_name;
++
++                for (u32 i = 0, count = _GetItemCount(in_restrictions.c_str()); in_restrictions.size() && i < count;
++                     ++i)
++                {
++                    shared_str name(_GetItem(in_restrictions.c_str(), i, restriction_name));
++                    auto restriction = Level().space_restriction_manager().restriction(name);
++                    if (!restriction)
++                    {
++                        in_restrictions_initialized = false;
++                        break;
++                    }
++
++                    const bool start_inside = restriction->inside(start.vertex_id, true, EPS_L);
++                    if (!restriction->initialized())
++                    {
++                        in_restrictions_initialized = false;
++                        break;
++                    }
++
++                    in_restriction_exit_states.push_back({restriction, start_inside, false});
++                    can_exit_in_restrictions = can_exit_in_restrictions || start_inside;
++                }
++
++                can_exit_in_restrictions = can_exit_in_restrictions && in_restrictions_initialized;
++
++                for (auto it = path.begin() + 1; it != path.end(); ++it)
++                {
++                    bool accessible = m_restricted_object->accessible(it->vertex_id);
++                    if (!accessible && can_exit_in_restrictions)
++                    {
++                        accessible = !out_restriction ||
++                            out_restriction->inside(it->vertex_id, false, EPS_L);
++
++                        if (accessible)
++                        {
++                            for (const SInRestrictionExitState& state : in_restriction_exit_states)
++                            {
++                                const bool inside = state.restriction->inside(it->vertex_id, true, EPS_L);
++                                if (inside && (!state.start_inside || state.exited))
++                                {
++                                    accessible = false;
++                                    break;
++                                }
++                            }
++                        }
++                    }
++
++                    if (!accessible)
++                    {
++                        rejected_path_index = static_cast<u32>(it - path.begin());
++                        return false;
++                    }
++
++                    if (can_exit_in_restrictions)
++                    {
++                        for (SInRestrictionExitState& state : in_restriction_exit_states)
++                        {
++                            if (state.start_inside && !state.exited &&
++                                !state.restriction->inside(it->vertex_id, true, EPS_L))
++                            {
++                                state.exited = true;
++                            }
++                        }
++                    }
++                }
++
++                return true;
++            };
++
++            if (visible_key_points_valid && visible_key_points.size() >= 2)
++            {
++                xr_vector<STravelPathPoint> shortcut_path;
++                xr_vector<STravelPathPoint> shortcut_validation_path;
++                shortcut_path.push_back(m_path.front());
++                shortcut_validation_path.push_back(m_path.front());
++
++                STravelPathPoint example{};
++                example.velocity = fallback_velocity;
++                bool shortcut_valid = true;
++
++                for (u32 i = 1; i < visible_key_points.size(); ++i)
++                {
++                    const STravelPoint& start_point = visible_key_points[i - 1];
++                    const STravelPoint& finish_point = visible_key_points[i];
++                    xr_vector<STravelPathPoint> segment_path;
++                    if (!ai().level_graph().create_straight_path<false>(start_point.vertex_id,
++                            start_point.position, finish_point.position, segment_path, example, false))
++                    {
++                        shortcut_valid = false;
++                        break;
++                    }
++
++                    shortcut_validation_path.insert(
++                        shortcut_validation_path.end(), segment_path.begin(), segment_path.end());
++
++                    if (i + 1 == visible_key_points.size())
++                    {
++                        STravelPathPoint point{};
++                        point.position = m_corrected_dest_position;
++                        point.vertex_id = dest.vertex_id;
++                        point.velocity = fallback_velocity;
++                        shortcut_path.push_back(point);
++                    }
++                    else
++                    {
++                        Fvector position = ai().level_graph().v3d(finish_point.position);
++                        position.y = ai().level_graph().vertex_plane_y(
++                            finish_point.vertex_id, position.x, position.z);
++                        STravelPathPoint point{};
++                        point.position = position;
++                        point.vertex_id = finish_point.vertex_id;
++                        point.velocity = fallback_velocity;
++                        shortcut_path.push_back(point);
++                    }
++                }
++
++                u32 rejected_path_index = 0;
++                if (shortcut_valid && path_is_accessible(shortcut_validation_path, rejected_path_index))
++                {
++                    m_path.swap(shortcut_path);
++                    ai().level_graph().assign_y_values(m_path);
++                    if (m_state_patrol_path)
++                        add_patrol_point();
++                    m_failed = false;
++                    return true;
++                }
++            }
++
++            u32 rejected_path_index = 0;
++            if (!path_is_accessible(m_path, rejected_path_index))
++            {
++                auto it = m_path.begin() + rejected_path_index;
++                const u32 path_index = rejected_path_index;
++                const bool graph_accessible = ai().level_graph().is_accessible(it->vertex_id);
++                PerformanceMetrics::RecordDetailPathFailure(
++                    PerformanceMetrics::EDetailPathFailureReason::FallbackRestrictedVertex);
++                if (PerformanceMetrics::ShouldLogDetailPathFailure(m_restricted_object->object().ID(),
++                        PerformanceMetrics::EDetailPathFailureReason::FallbackRestrictedVertex))
++                {
++                    const Fvector& position = it->position;
++                    Msg("[DETAIL_PATH_REJECT] time=%u object_id=%u object=%s stage=graph_fallback "
++                        "reason=fallback_restricted_vertex "
++                        "path_index=%u vertex_id=%u position=[%f,%f,%f] graph_mask_accessible=%d "
++                        "object_accessible=0 raw_out_restrictions=%s raw_in_restrictions=%s "
++                        "out_restrictions=%s in_restrictions=%s",
++                        Device.dwTimeGlobal, m_restricted_object->object().ID(),
++                        m_restricted_object->object().cName().c_str(), path_index, it->vertex_id, VPUSH(position),
++                        graph_accessible ? 1 : 0, m_restricted_object->base_out_restrictions().c_str(),
++                        m_restricted_object->base_in_restrictions().c_str(),
++                        m_restricted_object->out_restrictions().c_str(),
++                        m_restricted_object->in_restrictions().c_str());
++                    log_restriction_membership(m_restricted_object, "in",
++                        m_restricted_object->in_restrictions(), true, start.vertex_id, it->vertex_id,
++                        dest.vertex_id);
++                    log_restriction_membership(m_restricted_object, "out",
++                        m_restricted_object->out_restrictions(), false, start.vertex_id, it->vertex_id,
++                        dest.vertex_id);
++                }
++                m_path.clear();
++                return false;
++            }
++        }
++
++        ai().level_graph().assign_y_values(m_path);
++        if (m_state_patrol_path)
++            add_patrol_point();
++        m_failed = false;
++        return true;
++    };
++
++    auto invoke_graph_path_fallback = [&](const char* trigger) {
++        if (!detail_path_ab_test::enabled())
++            return;
++
++        ++m_ab_fallback_requests;
++        const bool fallback_enabled = detail_path_ab_test::fallback_enabled();
++        CCustomMonster* object = m_restricted_object ? &m_restricted_object->object() : nullptr;
++        Fvector object_position{};
++        u32 vertex_id = u32(-1);
++        float graph_height = 0.f;
++        bool graph_height_valid = false;
++        if (object)
++        {
++            object_position = object->Position();
++            vertex_id = object->ai_location().level_vertex_id();
++            if (ai().level_graph().valid_vertex_id(vertex_id))
++            {
++                graph_height = ai().level_graph().vertex_plane_y(
++                    vertex_id, object_position.x, object_position.z);
++                graph_height_valid = true;
++            }
++        }
++
++        Msg("[DETAIL_PATH_AB] run=%s event=fallback_decision actor_id=%u actor=%s type=%s frame=%u "
++            "trigger=%s fallback_called=%d actor_pos=[%f,%f,%f] graph_vertex=%u graph_height_valid=%d "
++            "graph_height=%f",
++            detail_path_ab_test::run_name(), object ? object->ID() : 0,
++            object ? object->cName().c_str() : "unknown",
++            object ? object->cNameSect().c_str() : "unknown", Device.dwFrame, trigger,
++            fallback_enabled ? 1 : 0, VPUSH(object_position), vertex_id, graph_height_valid ? 1 : 0, graph_height);
++
++        if (!fallback_enabled)
++            return;
++
++        ++m_ab_fallback_calls;
++        const bool succeeded = build_graph_path_fallback();
++        Msg("[DETAIL_PATH_AB] run=%s event=fallback_result actor_id=%u actor=%s type=%s frame=%u "
++            "trigger=%s succeeded=%d detail_failed=%d path_points=%zu",
++            detail_path_ab_test::run_name(), object ? object->ID() : 0,
++            object ? object->cName().c_str() : "unknown",
++            object ? object->cNameSect().c_str() : "unknown", Device.dwFrame, trigger, succeeded ? 1 : 0,
++            m_failed ? 1 : 0, m_path.size());
++    };
++
+     if (m_restricted_object)
+     {
+ #ifdef DEBUG
+@@ -861,17 +1448,30 @@ void CDetailPathManager::build_smooth_path(const xr_vector<u32>& level_path, u32
+ 
+     xr_vector<STravelParamsIndex>& finish_params = m_use_dest_orientation ? m_start_params : m_dest_params;
+ 
+-    if (!fill_key_points(level_path, intermediate_index, start, dest))
++    PerformanceMetrics::EDetailPathFailureReason key_point_failure =
++        PerformanceMetrics::EDetailPathFailureReason::KeyPointNoProgress;
++    if (!fill_key_points(level_path, intermediate_index, start, dest, key_point_failure))
+     {
+-        if (m_restricted_object)
+-            m_restricted_object->remove_border();
+-        return;
++        visible_key_points_valid = false;
++        const char* rejection = key_point_failure ==
++                PerformanceMetrics::EDetailPathFailureReason::KeyPointDestinationNotVisible ?
++            "destination is not visible from the final generated key point" :
++            "key-point search made no progress along the level path";
++        record_detail_path_failure(m_restricted_object, key_point_failure, "key_point_generation", rejection);
++        invoke_graph_path_fallback("key_point_generation_failure");
+     }
++    else
++    {
++        visible_key_points = m_key_points;
++        visible_key_points_valid = true;
++        postprocess_key_points(
++            level_path, intermediate_index, start, dest, finish_params, straight_line_index, straight_line_index_negative);
+ 
+-    postprocess_key_points(
+-        level_path, intermediate_index, start, dest, finish_params, straight_line_index, straight_line_index_negative);
++        build_path_via_key_points(start, dest, finish_params, straight_line_index, straight_line_index_negative);
+ 
+-    build_path_via_key_points(start, dest, finish_params, straight_line_index, straight_line_index_negative);
++        if (m_failed)
++            invoke_graph_path_fallback("smooth_path_failure");
++    }
+ 
+     if (m_restricted_object)
+         m_restricted_object->remove_border();
+diff --git a/src/xrGame/movement_manager.cpp b/src/xrGame/movement_manager.cpp
+index 956405808e8152ce2bab42669217752bed082b76..39b3fe4938456dbce237cef9ea724131f52f3c22 100644
+--- a/src/xrGame/movement_manager.cpp
++++ b/src/xrGame/movement_manager.cpp
+@@ -89,6 +89,7 @@ void CMovementManager::reinit()
+     m_path_type = ePathTypeNoPath;
+     m_path_state = ePathStateDummy;
+     m_path_actuality = true;
++    m_detail_path_retry_pending = false;
+     m_speed = 0.f;
+     m_old_desirable_speed = 0.f;
+     m_build_at_once = false;
+@@ -143,6 +144,21 @@ void CMovementManager::update_path()
+     if (!enabled() || wait_for_distributed_computation())
+         return;
+ 
++    if (m_detail_path_retry_pending)
++    {
++        const bool request_changed = !restrictions().actual() ||
++            m_detail_path_retry_path_type != static_cast<u32>(m_path_type) ||
++            m_detail_path_retry_start_vertex != object().ai_location().level_vertex_id() ||
++            m_detail_path_retry_level_dest_vertex != level_path().dest_vertex_id() ||
++            m_detail_path_retry_game_dest_vertex != static_cast<u32>(game_path().dest_vertex_id()) ||
++            !detail().dest_position().similar(m_detail_path_retry_dest_position, EPS_L);
++
++        if (request_changed || Device.dwTimeGlobal - m_detail_path_retry_time >= 800)
++            m_detail_path_retry_pending = false;
++        else
++            return;
++    }
++
+     START_PROFILE("Build Path::update")
+ 
+     if (!game_path().evaluator())
+diff --git a/src/xrGame/movement_manager.h b/src/xrGame/movement_manager.h
+index 10f5584bde925dcb8e7dbcbf6154adb70622e464..190cc08f9cdc5b5c44272faafe4ade179d038fb3 100644
+--- a/src/xrGame/movement_manager.h
++++ b/src/xrGame/movement_manager.h
+@@ -126,6 +126,14 @@ protected:
+ private:
+     EPathState m_path_state;
+     EPathType m_path_type;
++    bool m_detail_path_retry_pending = false;
++    u32 m_detail_path_retry_time = 0;
++    u32 m_detail_path_retry_start_vertex = u32(-1);
++    u32 m_detail_path_retry_level_dest_vertex = u32(-1);
++    u32 m_detail_path_retry_game_dest_vertex = u32(-1);
++    u32 m_detail_path_retry_path_type = u32(-1);
++    Fvector m_detail_path_retry_dest_position{};
++    u32 m_last_detail_path_ab_diagnostic_time = 0;
+     bool m_enabled;
+     Fvector m_on_disable_object_position;
+     float m_old_desirable_speed;
+diff --git a/src/xrGame/movement_manager_game.cpp b/src/xrGame/movement_manager_game.cpp
+index ae78285dc2511148a327268cb697ea37803f302a..0dca46b080ba02bc5fba162af30a462c2de336a7 100644
+--- a/src/xrGame/movement_manager_game.cpp
++++ b/src/xrGame/movement_manager_game.cpp
+@@ -22,6 +22,26 @@
+ #include "level_path_builder.h"
+ #include "detail_path_builder.h"
+ #include "mt_config.h"
++#include "xrEngine/Stats.h"
++#include <chrono>
++
++void LogMovementPathBuildState(CMovementManager* manager, int movement_state, bool movement_executing)
++{
++    const auto object_id = manager->object().ID();
++    if (!PerformanceMetrics::ShouldLogPathBuild(object_id))
++        return;
++
++    const Fvector& position = manager->object().Position();
++    const Fvector& destination = manager->detail().dest_position();
++    Msg("[PATH_BUILD_STATE] time=%u object_id=%u object=%s type=%s position=[%f,%f,%f] "
++        "destination=[%f,%f,%f] game_path_failed=%d level_path_failed=%d detail_path_failed=%d "
++        "detail_path_valid=%d detail_points=%zu movement_state=%d movement_executing=%d",
++        Device.dwTimeGlobal, object_id, manager->object().cName().c_str(), manager->object().cNameSect().c_str(),
++        VPUSH(position), VPUSH(destination), manager->game_path().failed() ? 1 : 0,
++        manager->level_path().failed() ? 1 : 0, manager->detail().failed() ? 1 : 0,
++        manager->detail().valid() ? 1 : 0, manager->detail().path().size(), movement_state,
++        movement_executing ? 1 : 0);
++}
+ 
+ void CMovementManager::show_game_path_info()
+ {
+@@ -100,7 +120,12 @@ void CMovementManager::process_game_path()
+     }
+     case ePathStateBuildGamePath:
+     {
++        const auto path_start = std::chrono::steady_clock::now();
+         game_path().build_path(object().ai_location().game_vertex_id(), game_dest_vertex_id());
++        const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(
++            std::chrono::steady_clock::now() - path_start).count();
++        PerformanceMetrics::RecordPathAttempt(
++            PerformanceMetrics::EPathStage::Game, static_cast<std::uint64_t>(elapsed), game_path().failed());
+ 
+         if (game_path().failed())
+         {
+diff --git a/src/xrGame/movement_manager_patrol.cpp b/src/xrGame/movement_manager_patrol.cpp
+index b8b63803c6664908ec2abbfa0ffa0541cb7718ca..1b75813ae9ade1814076ea3a26bd6ae43f710f6a 100644
+--- a/src/xrGame/movement_manager_patrol.cpp
++++ b/src/xrGame/movement_manager_patrol.cpp
+@@ -32,6 +32,9 @@ void CMovementManager::process_patrol_path()
+     {
+     case ePathStateSelectPatrolPoint:
+     {
++        if (patrol().failed())
++            break;
++
+         patrol().select_point(object().Position(), level_path().m_dest_vertex_id);
+         if (patrol().failed())
+             break;
+diff --git a/src/xrGame/movement_manager_physic.cpp b/src/xrGame/movement_manager_physic.cpp
+index 9c7b94155943f2c4dcc735cdfb409f628953f54a..891daa83bd9ec3ff0b652e8c02012cd233480deb 100644
+--- a/src/xrGame/movement_manager_physic.cpp
++++ b/src/xrGame/movement_manager_physic.cpp
+@@ -8,13 +8,19 @@
+ 
+ #include "StdAfx.h"
+ #include "movement_manager.h"
++#include "detail_path_ab_test.h"
+ #include "PHMovementControl.h"
+ #include "detail_path_manager.h"
++#include "game_path_manager.h"
++#include "level_path_manager.h"
+ #include "Level.h"
++#include "ai_space.h"
++#include "xrAICore/Navigation/level_graph.h"
+ #include "CustomMonster.h"
+ #include "xrPhysics/IColisiondamageInfo.h"
+ 
+ #include "xrEngine/profiler.h"
++#include "xrEngine/Stats.h"
+ 
+ // Lain: added
+ #include "steering_behaviour.h"
+@@ -29,6 +35,21 @@
+ 
+ #define DISTANCE_PHISICS_ENABLE_CHARACTERS 2.f
+ 
++namespace
++{
++const char* movement_environment_name(CPHMovementControl::EEnvironment environment)
++{
++    switch (environment)
++    {
++    case CPHMovementControl::peOnGround: return "on_ground";
++    case CPHMovementControl::peAtWall: return "at_wall";
++    case CPHMovementControl::peInAir: return "in_air";
++    }
++
++    return "unknown";
++}
++}
++
+ float CMovementManager::speed(CPHMovementControl* movement_control) const
+ {
+     VERIFY(movement_control);
+@@ -206,7 +227,69 @@ void CMovementManager::move_along_path(CPHMovementControl* movement_control, Fve
+     float precision = 0.5f;
+ 
+     // Если нет движения по пути
+-    if (!move_along_path())
++    const bool path_execution = move_along_path();
++    const auto object_id = object().ID();
++    const bool ab_test_enabled = detail_path_ab_test::enabled();
++    const bool ab_log_due = ab_test_enabled &&
++        (!m_last_detail_path_ab_diagnostic_time ||
++            Device.dwTimeGlobal - m_last_detail_path_ab_diagnostic_time >= 250);
++    if (ab_log_due)
++        m_last_detail_path_ab_diagnostic_time = Device.dwTimeGlobal;
++
++    auto log_ab_movement = [&](const char* method, int try_position_result) {
++        if (!ab_log_due)
++            return;
++
++        const Fvector& object_position = object().Position();
++        Fvector controller_position{};
++        const bool controller_exists = movement_control->CharacterExist();
++        if (controller_exists)
++            movement_control->GetCharacterPosition(controller_position);
++        Fvector ground_contact_position{};
++        Fvector ground_contact_normal{};
++        const bool ground_contact_valid =
++            movement_control->GetGroundContact(ground_contact_position, ground_contact_normal);
++
++        const u32 vertex_id = object().ai_location().level_vertex_id();
++        const bool graph_height_valid = ai().level_graph().valid_vertex_id(vertex_id);
++        const float graph_height = graph_height_valid ?
++            ai().level_graph().vertex_plane_y(vertex_id, object_position.x, object_position.z) :
++            0.f;
++
++        Msg("[DETAIL_PATH_AB] run=%s event=movement_sample actor_id=%u actor=%s type=%s frame=%u "
++            "method=%s try_position_result=%d object_pos=[%f,%f,%f] controller_exists=%d "
++            "controller_pos_valid=%d controller_pos=[%f,%f,%f] graph_vertex=%u graph_height_valid=%d "
++            "graph_height=%f ground_contact_valid=%d ground_contact_pos=[%f,%f,%f] "
++            "ground_contact_normal=[%f,%f,%f] ground_state_last_update=%s controller_enabled=%d "
++            "fallback_requests=%u fallback_calls=%u",
++            detail_path_ab_test::run_name(), object_id, object().cName().c_str(), object().cNameSect().c_str(),
++            Device.dwFrame, method, try_position_result, VPUSH(object_position), controller_exists ? 1 : 0,
++            controller_exists ? 1 : 0, VPUSH(controller_position), vertex_id, graph_height_valid ? 1 : 0,
++            graph_height, ground_contact_valid ? 1 : 0, VPUSH(ground_contact_position), VPUSH(ground_contact_normal),
++            movement_environment_name(movement_control->Environment()),
++            controller_exists && movement_control->IsCharacterEnabled() ? 1 : 0,
++            detail().ab_fallback_requests(), detail().ab_fallback_calls());
++    };
++
++    if (PerformanceMetrics::ShouldLogMovementState(object_id))
++    {
++        const Fvector& position = object().Position();
++        const Fvector& destination = detail().dest_position();
++        const auto& detail_path = detail().path();
++        const u32 travel_point = detail().m_current_travel_point;
++        Msg("[MOVEMENT_STATE] object_id=%u object=%s type=%s position=[%f,%f,%f] "
++            "destination=[%f,%f,%f] game_path_failed=%d level_path_failed=%d detail_path_failed=%d "
++            "detail_path_valid=%d detail_points=%zu travel_point=%u movement_state=%d enabled=%d "
++            "movement_executing=%d desired_speed=%f",
++            object_id, object().cName().c_str(), object().cNameSect().c_str(), VPUSH(position), VPUSH(destination),
++            game_path().failed() ? 1 : 0, level_path().failed() ? 1 : 0, detail().failed() ? 1 : 0,
++            detail().valid() ? 1 : 0, detail_path.size(), travel_point, static_cast<int>(m_path_state),
++            enabled() ? 1 : 0, path_execution ? 1 : 0, old_desirable_speed());
++    }
++
++    bool path_idle_direct_set = false;
++    DBG_PH_MOVE_CONDITIONS(path_idle_direct_set = ph_dbg_draw_mask.test(phDbgNeverUseAiPhMove);)
++    if (!path_execution)
+     {
+         m_speed = 0.f;
+ 
+@@ -223,6 +306,7 @@ void CMovementManager::move_along_path(CPHMovementControl* movement_control, Fve
+ 
+         // проверка на хит
+         apply_collision_hit(movement_control);
++        log_ab_movement(path_idle_direct_set ? "direct_SetPosition" : "controller_calculate", -1);
+         //		Msg				("[%6d][%s] no move,
+         // curr_tp=%d",Device.dwFrame,*object().cName(),detail().m_current_travel_point);
+         return;
+@@ -302,12 +386,20 @@ void CMovementManager::move_along_path(CPHMovementControl* movement_control, Fve
+     if (!movement_control->PhysicsOnlyMode())
+         movement_control->SetCharacterVelocity(velocity);
+ 
++    const char* movement_method = "direct_SetPosition";
++    int try_position_result = -1;
++    bool try_position_called = false;
++    bool try_position_succeeded = false;
+     if (DBG_PH_MOVE_CONDITIONS(ph_dbg_draw_mask.test(phDbgNeverUseAiPhMove) ||
+             !ph_dbg_draw_mask.test(phDbgAlwaysUseAiPhMove) &&) !(m_nearest_objects.empty()))
+     { //  физ. объект
+ 
+-        if (DBG_PH_MOVE_CONDITIONS(!ph_dbg_draw_mask.test(phDbgNeverUseAiPhMove) &&) !movement_control->TryPosition(
+-                dest_position))
++        auto try_position = [&]() {
++            try_position_called = true;
++            try_position_succeeded = movement_control->TryPosition(dest_position);
++            return try_position_succeeded;
++        };
++        if (DBG_PH_MOVE_CONDITIONS(!ph_dbg_draw_mask.test(phDbgNeverUseAiPhMove) &&) !try_position())
+         {
+             movement_control->GetPosition(dest_position);
+             movement_control->Calculate(detail().path(), desirable_speed, detail().m_current_travel_point, precision);
+@@ -333,6 +425,11 @@ void CMovementManager::move_along_path(CPHMovementControl* movement_control, Fve
+         movement_control->DisableCharacter();
+         movement_control->b_exect_position = true;
+     }
++    if (try_position_called)
++    {
++        movement_method = "TryPosition";
++        try_position_result = try_position_succeeded ? 1 : 0;
++    }
+     /*
+     } else { // есть физ. объекты
+ 
+@@ -361,5 +458,6 @@ void CMovementManager::move_along_path(CPHMovementControl* movement_control, Fve
+             m_speed = 0.f;
+         }
+     }
++    log_ab_movement(movement_method, try_position_result);
+     STOP_PROFILE
+ }
+diff --git a/src/xrGame/patrol_path_manager.cpp b/src/xrGame/patrol_path_manager.cpp
+index 103ee8c2c10ce6bd37b4fbf619561ff9e73192d3..501fa605dd80aa383c2eff815f1b23b8f6d44cb6 100644
+--- a/src/xrGame/patrol_path_manager.cpp
++++ b/src/xrGame/patrol_path_manager.cpp
+@@ -156,6 +156,25 @@ void CPatrolPathManager::select_point(const Fvector& position, u32& dest_vertex_
+         }
+         if (!(vertex || show_restrictions(m_object)))
+         {
++            m_failed = true;
++            const Fvector& object_position = m_game_object->Position();
++            Msg("[PATROL_PATH_FAILURE] object_id=%d object=%s path=%s reason=no_accessible_vertex current=(%.3f,%.3f,%.3f)",
++                m_game_object->ID(), m_game_object->cName().c_str(), m_path_name.c_str(), object_position.x,
++                object_position.y, object_position.z);
++            for (const auto& entry : m_path->vertices())
++            {
++                const CPatrolPath::CVertex* candidate = entry.second;
++                const Fvector& vertex_position = candidate->data().position();
++                const u32 level_vertex_id = candidate->data().level_vertex_id();
++                const bool level_vertex_valid = ai().level_graph().valid_vertex_id(level_vertex_id);
++                const bool per_object_accessible = accessible(candidate);
++                Msg("[PATROL_PATH_VERTEX] object_id=%d object=%s path=%s index=%u name=%s level_vertex=%u valid=%d "
++                    "position=(%.3f,%.3f,%.3f) per_object_accessible=%d rejection=%s",
++                    m_game_object->ID(), m_game_object->cName().c_str(), m_path_name.c_str(), entry.first,
++                    candidate->data().name().c_str(), level_vertex_id, level_vertex_valid, vertex_position.x,
++                    vertex_position.y, vertex_position.z, per_object_accessible,
++                    per_object_accessible ? "none" : "restricted_object_accessibility");
++            }
+             // ugly HACK, just because Plecha asked...
+             VERIFY2(vertex || show_restrictions(m_object),
+                 make_string("any vertex in patrol path [%s] is inaccessible for object [%s]", m_path_name.c_str(),
+@@ -394,6 +413,7 @@ void CPatrolPathManager::reset()
+     m_curr_point_index = u32(-1);
+     m_prev_point_index = u32(-1);
+     m_start_point_index = u32(-1);
++    m_failed = false;
+ 
+     m_start_type = ePatrolStartTypeDummy;
+     m_route_type = ePatrolRouteTypeDummy;
+diff --git a/src/xrGame/patrol_path_manager_inline.h b/src/xrGame/patrol_path_manager_inline.h
+index c3686b7785accdf73891aa99eb0a2bb75ed765fa..3f8cac92ce970ecc725f01488741878e7302b577 100644
+--- a/src/xrGame/patrol_path_manager_inline.h
++++ b/src/xrGame/patrol_path_manager_inline.h
+@@ -51,6 +51,8 @@ IC void CPatrolPathManager::set_path(const CPatrolPath* path, shared_str path_na
+ 
+ IC void CPatrolPathManager::set_start_type(const EPatrolStartType patrol_start_type)
+ {
++    if (m_start_type != patrol_start_type)
++        m_failed = false;
+     m_actuality = m_actuality && (m_start_type == patrol_start_type);
+     m_completed = m_completed && m_actuality;
+     m_start_type = patrol_start_type;
+@@ -58,6 +60,8 @@ IC void CPatrolPathManager::set_start_type(const EPatrolStartType patrol_start_t
+ 
+ IC void CPatrolPathManager::set_route_type(const EPatrolRouteType patrol_route_type)
+ {
++    if (m_route_type != patrol_route_type)
++        m_failed = false;
+     m_actuality = m_actuality && (m_route_type == patrol_route_type);
+     m_completed = m_completed && m_actuality;
+     m_route_type = patrol_route_type;
+@@ -68,6 +72,7 @@ IC void CPatrolPathManager::make_inactual()
+ {
+     m_actuality = false;
+     m_completed = false;
++    m_failed = false;
+ }
+ 
+ IC void CPatrolPathManager::set_path(shared_str path_name) { set_path(ai().patrol_paths().path(path_name), path_name); }
+diff --git a/src/xrGame/space_restriction_composition.cpp b/src/xrGame/space_restriction_composition.cpp
+index a8bf3037e23e79247b508ddac33ad55cd940ffc0..2b97282942afd22ea7c2fd7a0224cd859a3a9c45 100644
+--- a/src/xrGame/space_restriction_composition.cpp
++++ b/src/xrGame/space_restriction_composition.cpp
+@@ -14,6 +14,7 @@
+ #include "ai_space.h"
+ #include "xrAICore/Navigation/level_graph.h"
+ #include "xrAICore/Navigation/graph_engine.h"
++#include "xrEngine/Stats.h"
+ 
+ #ifdef DEBUG
+ #include "Level.h"
+@@ -162,10 +163,12 @@ void CSpaceRestrictionComposition::test_correctness()
+             }
+ 
+             nodes.clear();
++            PerformanceMetrics::BeginRestrictionMaskScope(0);
+             ai().level_graph().set_mask(border());
+             ai().graph_engine().search(ai().level_graph(), restriction->object().m_test_storage.back(),
+                 restriction->object().m_test_storage.back(), &nodes, GraphEngineSpace::CFlooder());
+             ai().level_graph().clear_mask(border());
++            PerformanceMetrics::EndRestrictionMaskScope();
+ 
+             if (nodes.size() == 65535)
+                 m_correct = true;
+diff --git a/src/xrGame/space_restriction_manager.cpp b/src/xrGame/space_restriction_manager.cpp
+index e122bbf62c695370333ee11ea8273b17eb0b155b..200097c0a5b1e3e1b8bace0a955328d6ba687aa0 100644
+--- a/src/xrGame/space_restriction_manager.cpp
++++ b/src/xrGame/space_restriction_manager.cpp
+@@ -12,6 +12,7 @@
+ #include "space_restriction_manager.h"
+ #include "space_restriction_bridge.h"
+ #include "Common/object_broker.h"
++#include "xrEngine/Stats.h"
+ 
+ struct CSpaceRestrictionManager::CClientRestriction
+ {
+@@ -55,7 +56,12 @@ void CSpaceRestrictionManager::remove_border(ALife::_OBJECT_ID id)
+ {
+     CRestrictionPtr client_restriction = restriction(id);
+     if (client_restriction)
++    {
++        const bool was_applied = client_restriction->applied();
+         client_restriction->remove_border();
++        if (was_applied)
++            PerformanceMetrics::EndRestrictionMaskScope();
++    }
+ }
+ 
+ shared_str CSpaceRestrictionManager::in_restrictions(ALife::_OBJECT_ID id)
+diff --git a/src/xrGame/space_restriction_manager_inline.h b/src/xrGame/space_restriction_manager_inline.h
+index a1a8e68c95a7b0a90ae7ead715d093d81dff5345..95fa02a57367d45abac15117cc0daa775ff697b2 100644
+--- a/src/xrGame/space_restriction_manager_inline.h
++++ b/src/xrGame/space_restriction_manager_inline.h
+@@ -8,6 +8,8 @@
+ 
+ #pragma once
+ 
++#include "xrEngine/Stats.h"
++
+ #ifdef DEBUG
+ IC const CSpaceRestrictionManager::SPACE_RESTRICTIONS& CSpaceRestrictionManager::restrictions() const
+ {
+@@ -20,5 +22,10 @@ IC void CSpaceRestrictionManager::add_border(ALife::_OBJECT_ID id, T1 p1, T2 p2)
+ {
+     CRestrictionPtr client_restriction = restriction(id);
+     if (client_restriction)
++    {
++        PerformanceMetrics::BeginRestrictionMaskScope(id);
+         client_restriction->add_border(p1, p2);
++        if (!client_restriction->applied())
++            PerformanceMetrics::EndRestrictionMaskScope();
++    }
+ }
+diff --git a/src/xrGame/space_restriction_shape.cpp b/src/xrGame/space_restriction_shape.cpp
+index e2b4a3b48297bb31e4d6e244253a7e19deaa9ec2..5e67015d61dfe8075f7650c158e4c0719a1ae2ef 100644
+--- a/src/xrGame/space_restriction_shape.cpp
++++ b/src/xrGame/space_restriction_shape.cpp
+@@ -12,6 +12,7 @@
+ #include "xrAICore/Navigation/level_graph.h"
+ #include "space_restrictor.h"
+ #include "xrAICore/Navigation/graph_engine.h"
++#include "xrEngine/Stats.h"
+ 
+ struct CBorderMergePredicate
+ {
+@@ -122,6 +123,7 @@ void CSpaceRestrictionShape::test_correctness()
+     m_test_storage.erase(std::unique(m_test_storage.begin(), m_test_storage.end()), m_test_storage.end());
+ 
+     // flood
++    PerformanceMetrics::BeginRestrictionMaskScope(m_restrictor ? m_restrictor->ID() : 0);
+     ai().level_graph().set_mask(border());
+ 
+     xr_vector<u32> nodes;
+@@ -129,6 +131,7 @@ void CSpaceRestrictionShape::test_correctness()
+         ai().level_graph(), m_test_storage.back(), m_test_storage.back(), &nodes, GraphEngineSpace::CFlooder());
+ 
+     ai().level_graph().clear_mask(border());
++    PerformanceMetrics::EndRestrictionMaskScope();
+ 
+     // compare
+     m_correct = (m_test_storage.size() == nodes.size());
+diff --git a/src/xrGame/stalker_movement_manager_smart_cover_loopholes.cpp b/src/xrGame/stalker_movement_manager_smart_cover_loopholes.cpp
+index 41ad98b1f9c841c96ac4eb5ae45c308d1b948083..daff730fb8000766148c93b36565e89e473ccffc 100644
+--- a/src/xrGame/stalker_movement_manager_smart_cover_loopholes.cpp
++++ b/src/xrGame/stalker_movement_manager_smart_cover_loopholes.cpp
+@@ -140,7 +140,7 @@ bool stalker_movement_manager_smart_cover::test_pick(Fvector source, Fvector des
+ 
+     float range = distance;
+     parameters params(range, object());
+-    collide::ray_defs ray_defs(source, direction, distance, CDB::OPT_CULL, collide::rqtStatic);
++    collide::ray_defs ray_defs(source, direction, distance, 0, collide::rqtStatic);
+     Level().ObjectSpace.RayQuery(m_ray_query_storage, ray_defs, &test_pick::callback, &params, NULL, NULL);
+     return (range == distance);
+ }
+diff --git a/src/xrGame/trajectories.cpp b/src/xrGame/trajectories.cpp
+index 88daae5f14790b4cc8603930c183eb2b4078e52f..cd1ea5183cfb74ddcc27ec0ceacda49d8103020d 100644
+--- a/src/xrGame/trajectories.cpp
++++ b/src/xrGame/trajectories.cpp
+@@ -114,7 +114,6 @@ static bool trajectory_check_collision(float low, float high, Fvector const& pos
+         if (_abs(box_z_axis.x) > epsilon || _abs(box_z_axis.z) > epsilon)
+         {
+             Fvector const down = {0, -1, 0};
+-            Fvector box_x_axis;
+             box_x_axis.crossproduct(box_z_axis, down);
+             box_y_axis.crossproduct(box_z_axis, box_x_axis);
+         }

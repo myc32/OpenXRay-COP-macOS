@@ -1,0 +1,1486 @@
+diff --git a/src/Layers/xrRender/ResourceManager.cpp b/src/Layers/xrRender/ResourceManager.cpp
+index be04b98ccd06a7353ec7bebd99b8c94821991b56..b2ddcc6240312833d9be0e6251e20f8e0495ce76 100644
+--- a/src/Layers/xrRender/ResourceManager.cpp
++++ b/src/Layers/xrRender/ResourceManager.cpp
+@@ -11,6 +11,9 @@
+ #include "tss.h"
+ #include "Blender.h"
+ #include "Blender_Recorder.h"
++#if defined(USE_OGL) && defined(XR_PLATFORM_APPLE) && !defined(DEBUG)
++#include "Layers/xrRenderPC_GL/ReleaseShaderFiles.h"
++#endif
+ 
+ namespace xray::render::RENDER_NAMESPACE
+ {
+@@ -251,6 +254,10 @@ Shader* CResourceManager::_cpp_Create(LPCSTR s_shader, LPCSTR s_textures, LPCSTR
+ 
+ IReader* open_shader(pcstr shader)
+ {
++#if defined(USE_OGL) && defined(XR_PLATFORM_APPLE) && !defined(DEBUG)
++    if (release_shader_overlay_enabled())
++        return open_release_shader(shader);
++#endif
+     string_path shaderPath;
+ 
+     FS.update_path(shaderPath, "$game_shaders$", RImplementation.getShaderPath());
+diff --git a/src/Layers/xrRender/ShaderResourceTraits.h b/src/Layers/xrRender/ShaderResourceTraits.h
+index 6f426275f6cdcd36a7056f7f8b690ab170ffbfb4..b395522181b51b0048858a4da135014aaeb1559b 100644
+--- a/src/Layers/xrRender/ShaderResourceTraits.h
++++ b/src/Layers/xrRender/ShaderResourceTraits.h
+@@ -1,6 +1,9 @@
+ #pragma once
+ 
+ #include "ResourceManager.h"
++#if defined(USE_OGL) && defined(XR_PLATFORM_APPLE) && !defined(DEBUG)
++#include "Layers/xrRenderPC_GL/ReleaseShaderFiles.h"
++#endif
+ 
+ namespace xray::render::RENDER_NAMESPACE
+ {
+@@ -684,7 +687,17 @@ T* CResourceManager::CreateShader(cpcstr name, pcstr filename /*= nullptr*/, u32
+         FS.update_path(cname, "$game_shaders$", cname);
+ 
+         // Try to open
+-        IReader* file = FS.r_open(cname);
++        IReader* file;
++#if defined(USE_OGL) && defined(XR_PLATFORM_APPLE) && !defined(DEBUG)
++        if (release_shader_overlay_enabled())
++        {
++            string_path relative;
++            strconcat(relative, shName, ShaderTypeTraits<T>::GetShaderExt());
++            file = open_release_shader(relative);
++        }
++        else
++#endif
++            file = FS.r_open(cname);
+ 
+         // Here we can fallback to "stub_default"
+         bool fallback = m_shader_fallback_allowed;
+@@ -699,7 +712,12 @@ T* CResourceManager::CreateShader(cpcstr name, pcstr filename /*= nullptr*/, u32
+             Msg("CreateShader: %s is missing. Replacing it with %s", cname, tmp);
+             strconcat(cname, RImplementation.getShaderPath(), tmp);
+             FS.update_path(cname, "$game_shaders$", cname);
+-            file = FS.r_open(cname);
++#if defined(USE_OGL) && defined(XR_PLATFORM_APPLE) && !defined(DEBUG)
++            if (release_shader_overlay_enabled())
++                file = open_release_shader(tmp);
++            else
++#endif
++                file = FS.r_open(cname);
+         }
+         R_ASSERT3(file, "Shader file doesnt exist", cname);
+ 
+diff --git a/src/Layers/xrRender/SkeletonAnimated.cpp b/src/Layers/xrRender/SkeletonAnimated.cpp
+index 84d1f56bf9d4c3ce3bd4db2f5a4f43d87bc25af9..9c433f10337ab8488376ea6f97a9f61fcd95699c 100644
+--- a/src/Layers/xrRender/SkeletonAnimated.cpp
++++ b/src/Layers/xrRender/SkeletonAnimated.cpp
+@@ -11,6 +11,9 @@
+ #ifdef DEBUG
+ #include "xrCore/dump_string.h"
+ #endif
++#if defined(DEBUG) && defined(XR_PLATFORM_APPLE) && defined(XR_ARCHITECTURE_ARM64)
++#include <atomic>
++#endif
+ 
+ extern ENGINE_API shared_str current_player_hud_sect;
+ 
+@@ -19,6 +22,25 @@ namespace xray::render::RENDER_NAMESPACE
+ extern int psSkeletonUpdate;
+ using namespace animation;
+ 
++#if defined(XR_PLATFORM_APPLE) && defined(XR_ARCHITECTURE_ARM64)
++static bool normalize_subnormal_bone_matrix(Fmatrix& matrix)
++{
++    bool changed = false;
++    for (auto& row : matrix.m)
++    {
++        for (float& value : row)
++        {
++            if (std::fpclassify(value) == FP_SUBNORMAL)
++            {
++                value = 0.f;
++                changed = true;
++            }
++        }
++    }
++    return changed;
++}
++#endif
++
+ //////////////////////////////////////////////////////////////////////////
+ // BoneInstance methods
+ void CBlendInstance::construct() { Blend.clear(); }
+@@ -913,8 +935,85 @@ void CKinematicsAnimated::LL_BoneMatrixBuild(CBoneInstance& bi, const Fmatrix* p
+     Fmatrix RES;
+     RES.mk_xform(Result.Q, Result.T);
+     bi.mTransform.mul_43(*parent, RES);
++#if defined(XR_PLATFORM_APPLE) && defined(XR_ARCHITECTURE_ARM64)
++    if (normalize_subnormal_bone_matrix(bi.mTransform))
++    {
++#ifdef DEBUG
++        static std::atomic_flag logged = ATOMIC_FLAG_INIT;
++        if (!logged.test_and_set(std::memory_order_relaxed))
++            Msg("[BONE_MATRIX_DIAG] normalized subnormal transform component; model=%s",
++                dbg_name.c_str() ? dbg_name.c_str() : "<unknown>");
++#endif
++    }
++#endif
+ #ifdef DEBUG
+ #ifndef _EDITOR
++    if (!_valid(bi.mTransform))
++    {
++        u16 bone_id = BI_NONE;
++        for (u16 i = 0; i < bones->size(); ++i)
++        {
++            if (&bone_instances[i] == &bi)
++            {
++                bone_id = i;
++                break;
++            }
++        }
++        LPCSTR bone_name = bone_id == BI_NONE ? nullptr : LL_BoneName_dbg(bone_id);
++        Msg("[BONE_MATRIX_DIAG] model=%s skeleton=%p bone_id=%u bone=%s channels=%u",
++            dbg_name.c_str() ? dbg_name.c_str() : "<unknown>", static_cast<void*>(this), u32(bone_id),
++            bone_name ? bone_name : "<unknown>", u32(ch_count));
++        Msg("[BONE_MATRIX_DIAG] result q=(%a,%a,%a,%a) t=(%a,%a,%a)",
++            Result.Q.x, Result.Q.y, Result.Q.z, Result.Q.w, Result.T.x, Result.T.y, Result.T.z);
++
++        const auto log_matrix = [](LPCSTR name, const Fmatrix& matrix)
++        {
++            for (u32 row = 0; row < 4; ++row)
++            {
++                Msg("[BONE_MATRIX_DIAG] %s row=%u values=(%a,%a,%a,%a)", name, row,
++                    matrix.m[row][0], matrix.m[row][1], matrix.m[row][2], matrix.m[row][3]);
++                for (u32 col = 0; col < 4; ++col)
++                {
++                    const float value = matrix.m[row][col];
++                    if (!_valid(value))
++                    {
++                        const int cls = std::fpclassify(value);
++                        LPCSTR kind = cls == FP_SUBNORMAL ? "subnormal" :
++                            cls == FP_INFINITE ? "infinite" : cls == FP_NAN ? "nan" : "other";
++                        Msg("[BONE_MATRIX_DIAG] %s invalid row=%u col=%u value=%a class=%s",
++                            name, row, col, value, kind);
++                    }
++                }
++            }
++        };
++        log_matrix("parent", *parent);
++        log_matrix("local", RES);
++        log_matrix("transform", bi.mTransform);
++
++        u16 mixed_channel = 0;
++        for (u16 channel = 0; channel < MAX_CHANNELS; ++channel)
++        {
++            const int count = keys.chanel_blend_conts[channel];
++            if (channel != 0 && count == 0)
++                continue;
++            const CKey& key = channel_keys[mixed_channel];
++            const auto& def = BC[mixed_channel++];
++            Msg("[BONE_MATRIX_DIAG] channel=%u count=%d factor=%a rule=%d q=(%a,%a,%a,%a) t=(%a,%a,%a)",
++                u32(channel), count, def.factor, int(def.rule.extern_),
++                key.Q.x, key.Q.y, key.Q.z, key.Q.w, key.T.x, key.T.y, key.T.z);
++            for (int i = 0; i < count; ++i)
++            {
++                const CBlend& blend = *keys.blends[channel][i];
++                const CKey& source = keys.keys[channel][i];
++                Msg("[BONE_MATRIX_DIAG] blend=%d motion=(%u,%u) weight=%a time=%a total=%a speed=%a "
++                    "q=(%a,%a,%a,%a) t=(%a,%a,%a)",
++                    i, u32(blend.motionID.slot), u32(blend.motionID.idx), blend.blendAmount, blend.timeCurrent,
++                    blend.timeTotal, blend.speed, source.Q.x, source.Q.y, source.Q.z, source.Q.w,
++                    source.T.x, source.T.y, source.T.z);
++            }
++        }
++        FlushLog();
++    }
+     if (!check_scale(RES))
+     {
+         VERIFY(check_scale(bi.mTransform));
+diff --git a/src/Layers/xrRender/blenders/uber_deffer.cpp b/src/Layers/xrRender/blenders/uber_deffer.cpp
+index 5ba66556a7ea2a382ccd0dc8b7a5849ee01faf2e..7d81d42245b807bdd1195f77a686e4ea54f3a11b 100644
+--- a/src/Layers/xrRender/blenders/uber_deffer.cpp
++++ b/src/Layers/xrRender/blenders/uber_deffer.cpp
+@@ -1,5 +1,8 @@
+ #include "stdafx.h"
+ #include "uber_deffer.h"
++#if defined(USE_OGL) && defined(XR_PLATFORM_APPLE) && !defined(DEBUG)
++#include "Layers/xrRenderPC_GL/ReleaseShaderFiles.h"
++#endif
+ 
+ namespace xray::render::RENDER_NAMESPACE
+ {
+@@ -71,8 +74,17 @@ void uber_deffer(CBlender_Compile& C, bool hq, LPCSTR _vspec, LPCSTR _pspec, BOO
+ 
+         if (hq && C.bUseSteepParallax && 0 == xr_strcmp(_pspec, "impl"))
+         {
+-            string_path fn;
+-            if (FS.exist(fn, _game_shaders_, ps, "_steep.ps"))
++            bool exists;
++#if defined(USE_OGL) && defined(XR_PLATFORM_APPLE) && !defined(DEBUG)
++            if (release_shader_overlay_enabled())
++                exists = release_steep_shader_exists(ps);
++            else
++#endif
++            {
++                string_path fn;
++                exists = FS.exist(fn, _game_shaders_, ps, "_steep.ps");
++            }
++            if (exists)
+                 xr_strcat(ps, "_steep");
+         }
+     }
+diff --git a/src/Layers/xrRender/r__dsgraph_render.cpp b/src/Layers/xrRender/r__dsgraph_render.cpp
+index bebaf08403696306ecf8a1f7f3201916f6ede57c..41ff425bde19040a697dbaed55fa2b9e9814f0a7 100644
+--- a/src/Layers/xrRender/r__dsgraph_render.cpp
++++ b/src/Layers/xrRender/r__dsgraph_render.cpp
+@@ -36,6 +36,20 @@ bool cmp_pass(const T& left, const T& right)
+     return left->second.ssa >= right->second.ssa;
+ }
+ 
++#if RENDER == R_R2
++bool is_skeletal_geometry(const dxRender_Visual* visual)
++{
++    return visual->Type == MT_SKELETON_GEOMDEF_PM || visual->Type == MT_SKELETON_GEOMDEF_ST;
++}
++
++void set_character_wetness_stencil(CBackend& cmd_list, bool character)
++{
++    // Bit 1 marks skeletal character pixels; bit 0 remains the scene-geometry marker.
++    cmd_list.set_Stencil(TRUE, D3DCMP_ALWAYS, character ? 0x03 : 0x01, 0xff, character ? 0x02 : 0x7f,
++        D3DSTENCILOP_KEEP, D3DSTENCILOP_REPLACE, D3DSTENCILOP_KEEP);
++}
++#endif
++
+ void R_dsgraph_structure::render_graph(u32 _priority)
+ {
+     PIX_EVENT_CTX(cmd_list, dsgraph_render_graph);
+@@ -72,10 +86,20 @@ void R_dsgraph_structure::render_graph(u32 _priority)
+ #ifdef USE_DX11
+                     cmd_list.LOD.set_LOD(LOD);
+ #endif
++#if RENDER == R_R2
++                    const bool mark_character = o.phase == CRender::PHASE_NORMAL && is_skeletal_geometry(item.pVisual);
++                    if (mark_character)
++                        set_character_wetness_stencil(cmd_list, true);
++#endif
++
+                     // --#SM+#-- Обновляем шейдерные данные модели [update shader values for this model]
+                     // RCache.hemi.c_update(item.pVisual);
+ 
+                     item.pVisual->Render(cmd_list, LOD, o.phase == CRender::PHASE_SMAP);
++#if RENDER == R_R2
++                    if (mark_character)
++                        set_character_wetness_stencil(cmd_list, false);
++#endif
+                 }
+                 items.clear();
+ 
+@@ -117,10 +141,20 @@ void R_dsgraph_structure::render_graph(u32 _priority)
+ #ifdef USE_DX11
+                     cmd_list.LOD.set_LOD(LOD);
+ #endif
++#if RENDER == R_R2
++                    const bool mark_character = o.phase == CRender::PHASE_NORMAL && is_skeletal_geometry(item.pVisual);
++                    if (mark_character)
++                        set_character_wetness_stencil(cmd_list, true);
++#endif
++
+                     // --#SM+#-- Обновляем шейдерные данные модели [update shader values for this model]
+                     // RCache.hemi.c_update(item.pVisual);
+ 
+                     item.pVisual->Render(cmd_list, LOD, o.phase == CRender::PHASE_SMAP);
++#if RENDER == R_R2
++                    if (mark_character)
++                        set_character_wetness_stencil(cmd_list, false);
++#endif
+                 }
+                 items.clear();
+             }
+diff --git a/src/Layers/xrRenderGL/glResourceManager_Scripting.cpp b/src/Layers/xrRenderGL/glResourceManager_Scripting.cpp
+index be51f7e4bd9ecaa12b373372e16e9f629fad2019..878fbd4e9d98763b4e3f45bd4cce1c9367d5ce1c 100644
+--- a/src/Layers/xrRenderGL/glResourceManager_Scripting.cpp
++++ b/src/Layers/xrRenderGL/glResourceManager_Scripting.cpp
+@@ -9,6 +9,8 @@
+ #include "xrScriptEngine/script_engine.hpp"
+ #include "xrScriptEngine/script_space.hpp"
+ #include "xrCore/Threading/ScopeLock.hpp"
++#include "Layers/xrRenderPC_GL/ReleaseShaderFiles.h"
++#include "Layers/xrRenderPC_GL/ReleaseShaderLua.h"
+ 
+ #ifdef	DEBUG
+ #define MDB	Memory.dbg_check()
+@@ -414,6 +416,28 @@ void CResourceManager::LS_Load()
+ 
+     ScriptEngine.init(exporterFunc, false);
+     // load shaders
++#if defined(XR_PLATFORM_APPLE) && !defined(DEBUG)
++    if (release_shader_overlay_enabled())
++    {
++        const auto scripts = list_release_shader_scripts();
++        xr_string error;
++        CHECK_OR_EXIT(setup_release_shader_namespaces(ScriptEngine.lua(), scripts, error), error.c_str());
++        for (const auto& script : scripts)
++        {
++            string_path namesp;
++            xr_strcpy(namesp, script.name.c_str());
++            *strext(namesp) = 0;
++            if (0 == namesp[0])
++                xr_strcpy(namesp, ScriptEngine.GlobalNamespace);
++            else
++                CHECK_OR_EXIT(release_shader_namespace_available(ScriptEngine.lua(), namesp),
++                    std::string("Conflicting shader namespace: ") + namesp);
++            CHECK_OR_EXIT(ScriptEngine.load_file_into_namespace(script.path.c_str(), namesp, true),
++                std::string("Failed to load shader script: ") + script.path.c_str());
++        }
++        return;
++    }
++#endif
+     const char* shaderPath = RImplementation.getShaderPath();
+     xr_vector<char*>* folder = FS.file_list_open("$game_shaders$", shaderPath, FS_ListFiles | FS_RootOnly);
+     R_ASSERT3(folder, "Shader folder not found: ", shaderPath);
+@@ -438,6 +462,10 @@ BOOL CResourceManager::_lua_HasShader(LPCSTR s_shader)
+     string256 undercorated;
+     for (int i = 0, l = xr_strlen(s_shader) + 1; i < l; i++)
+         undercorated[i] = '\\' == s_shader[i] ? '_' : s_shader[i];
++#if defined(XR_PLATFORM_APPLE) && !defined(DEBUG)
++    if (release_shader_overlay_enabled())
++        normalize_release_shader_namespace(undercorated);
++#endif
+ 
+     ScopeLock scope(&ScriptEngineLock);
+ #ifdef _EDITOR
+@@ -457,6 +485,10 @@ Shader* CResourceManager::_lua_Create(LPCSTR d_shader, LPCSTR s_textures)
+     string256 undercorated;
+     for (int i = 0, l = xr_strlen(d_shader) + 1; i < l; i++)
+         undercorated[i] = '\\' == d_shader[i] ? '_' : d_shader[i];
++#if defined(XR_PLATFORM_APPLE) && !defined(DEBUG)
++    if (release_shader_overlay_enabled())
++        normalize_release_shader_namespace(undercorated);
++#endif
+     LPCSTR s_shader = undercorated;
+ 
+     // Access to template
+diff --git a/src/Layers/xrRenderGL/glTexture.cpp b/src/Layers/xrRenderGL/glTexture.cpp
+index 1cee8526717069e2343eb3adf7eb5930e078ec45..3413a8baa3baac4f9aa17f358f957b47131b8384 100644
+--- a/src/Layers/xrRenderGL/glTexture.cpp
++++ b/src/Layers/xrRenderGL/glTexture.cpp
+@@ -111,6 +111,18 @@ GLuint CRender::texture_load(pcstr fRName, u32& ret_msize, GLenum& ret_desc, u32
+     gli::texture texture = gli::load((char*)S->pointer(), img_size);
+     R_ASSERT2(!texture.empty(), fn);
+ 
++    // Work around compressed 3D texture incompatibility on macOS OpenGL.
++    if (texture.target() == gli::TARGET_3D && gli::is_compressed(texture.format()))
++    {
++        Msg("* Converting compressed 3D texture to RGBA8: %s", fn);
++
++        gli::texture3d texture3d_view(texture);
++        gli::texture3d converted_texture =
++            gli::convert(texture3d_view, gli::FORMAT_RGBA8_UNORM_PACK8);
++
++        texture = gli::texture(converted_texture);
++    }
++
+     u32 mip_cnt = u32(-1); // XXX: write to it when reading with GLI!
+ 
+ #ifdef XR_PLATFORM_WEB
+diff --git a/src/Layers/xrRenderGL/glr_screenshot.cpp b/src/Layers/xrRenderGL/glr_screenshot.cpp
+index 60fe082fe68b388b1a963719027403e22489fad3..4d3c51487ca318fc1989125c60436203410cc850 100644
+--- a/src/Layers/xrRenderGL/glr_screenshot.cpp
++++ b/src/Layers/xrRenderGL/glr_screenshot.cpp
+@@ -1,6 +1,8 @@
+ #include "stdafx.h"
+ 
+-//#include "xr_effgamma.h"
++#include <gli/gli.hpp>
++
++#include "xrCore/_color.h"
+ #include "xrCore/Media/Image.hpp"
+ #include "xrEngine/xrImage_Resampler.h"
+ 
+@@ -56,8 +58,63 @@ void CRender::Screenshot(ScreenshotMode mode /*= SM_NORMAL*/, pcstr name /*= nul
+     }
+ 
+     case SM_FOR_GAMESAVE:
+-        // XXX: Implement
++    {
++        if (!name || !*name || !Device.dwWidth || !Device.dwHeight)
++        {
++            Log("! Failed to make a save screenshot: invalid output name or framebuffer size");
++            break;
++        }
++
++        const size_t source_pixel_count = size_t(Device.dwWidth) * Device.dwHeight;
++        xr_vector<u8> source_pixels(source_pixel_count * 4);
++        glReadPixels(0, 0, Device.dwWidth, Device.dwHeight, GL_RGBA, GL_UNSIGNED_BYTE, source_pixels.data());
++
++        xr_vector<u32> source_colors(source_pixel_count);
++        for (u32 y = 0; y < Device.dwHeight; ++y)
++        {
++            const u32 source_y = Device.dwHeight - 1 - y;
++            for (u32 x = 0; x < Device.dwWidth; ++x)
++            {
++                const size_t source_offset = (size_t(source_y) * Device.dwWidth + x) * 4;
++                source_colors[size_t(y) * Device.dwWidth + x] = color_rgba(source_pixels[source_offset],
++                    source_pixels[source_offset + 1], source_pixels[source_offset + 2], source_pixels[source_offset + 3]);
++            }
++        }
++
++        xr_vector<u32> resized_colors(GAMESAVE_SIZE * GAMESAVE_SIZE);
++        imf_Process(resized_colors.data(), GAMESAVE_SIZE, GAMESAVE_SIZE, source_colors.data(), Device.dwWidth,
++            Device.dwHeight, imf_lanczos3);
++
++        gli::texture2d thumbnail(gli::FORMAT_RGBA8_UNORM_PACK8,
++            gli::extent2d(GAMESAVE_SIZE, GAMESAVE_SIZE), 1);
++        auto* thumbnail_pixels = static_cast<u8*>(thumbnail.data());
++        for (size_t i = 0, count = resized_colors.size(); i < count; ++i)
++        {
++            const u32 color = resized_colors[i];
++            thumbnail_pixels[i * 4] = static_cast<u8>(color_get_R(color));
++            thumbnail_pixels[i * 4 + 1] = static_cast<u8>(color_get_G(color));
++            thumbnail_pixels[i * 4 + 2] = static_cast<u8>(color_get_B(color));
++            thumbnail_pixels[i * 4 + 3] = static_cast<u8>(color_get_A(color));
++        }
++
++        std::vector<char> dds_data;
++        if (!gli::save_dds(thumbnail, dds_data))
++        {
++            Log("! Failed to make a save screenshot: DDS encoding failed");
++            break;
++        }
++
++        IWriter* fs = FS.w_open(name);
++        if (!fs)
++        {
++            Log("! Failed to make a save screenshot: couldn't open '%s'", name);
++            break;
++        }
++
++        fs->w(dds_data.data(), dds_data.size());
++        FS.w_close(fs);
+         break;
++    }
+ 
+     default:
+         VERIFY(!"CRender::Screenshot. This screenshot type is not supported for OGL.");
+diff --git a/src/Layers/xrRenderPC_GL/CMakeLists.txt b/src/Layers/xrRenderPC_GL/CMakeLists.txt
+index 9018d8bbff16b7483b69839698f411a591933ccd..8f509ea0a59d7cb2244eed095620c71b4e23f15a 100644
+--- a/src/Layers/xrRenderPC_GL/CMakeLists.txt
++++ b/src/Layers/xrRenderPC_GL/CMakeLists.txt
+@@ -11,6 +11,10 @@ target_sources(xrRender_GL PRIVATE
+     r2_test_hw.cpp
+     rgl_essl_web.h
+     rgl_shaders.cpp
++    ReleaseShaderFiles.cpp
++    ReleaseShaderFiles.h
++    ReleaseShaderLua.cpp
++    ReleaseShaderLua.h
+     stdafx.cpp
+     stdafx.h
+     xrRender_GL.cpp
+diff --git a/src/Layers/xrRenderPC_GL/ReleaseShaderFiles.cpp b/src/Layers/xrRenderPC_GL/ReleaseShaderFiles.cpp
+new file mode 100644
+--- /dev/null
++++ b/src/Layers/xrRenderPC_GL/ReleaseShaderFiles.cpp
+@@ -0,0 +1,258 @@
++#include "xrCore/stdafx.h"
++#include "ReleaseShaderFiles.h"
++
++#if defined(XR_PLATFORM_APPLE) && !defined(DEBUG)
++#include <cctype>
++#include <crt_externs.h>
++#include <filesystem>
++#include <map>
++#include <system_error>
++
++namespace xray::render::render_gl
++{
++namespace
++{
++namespace fs = std::filesystem;
++
++fs::path game_shaders()
++{
++    std::string root = FS.get_path("$fs_root$")->m_Path;
++    std::replace(root.begin(), root.end(), '\\', '/');
++    return fs::path(root) / "gamedata/shaders/gl";
++}
++
++fs::path application_shaders()
++{
++    return (fs::path(Core.ApplicationPath) / "../Resources/shaders/gl").lexically_normal();
++}
++
++void check_error(const std::error_code& error, const fs::path& path)
++{
++    CHECK_OR_EXIT(!error, "Cannot access shader resource '" + path.string() + "': " + error.message());
++}
++
++enum class Lookup
++{
++    found,
++    missing,
++    invalid
++};
++
++std::string lowercase(std::string value)
++{
++    std::transform(value.begin(), value.end(), value.begin(),
++        [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
++    return value;
++}
++
++Lookup shader_root(const fs::path& root, fs::path& canonical_root)
++{
++    std::error_code error;
++    fs::path component = root;
++    for (int i = 0; i < 3; ++i, component = component.parent_path())
++    {
++        const auto status = fs::symlink_status(component, error);
++        if (error == std::errc::no_such_file_or_directory)
++            return Lookup::missing;
++        check_error(error, component);
++        if (!fs::exists(status))
++            return Lookup::missing;
++        if (!fs::is_directory(status))
++        {
++            Msg("! Invalid or symbolic-link shader directory: %s", component.string().c_str());
++            return Lookup::invalid;
++        }
++    }
++    canonical_root = fs::canonical(root, error);
++    check_error(error, root);
++    return Lookup::found;
++}
++
++bool relative_shader_path(pcstr name, fs::path& result)
++{
++    std::string normalised = name;
++    std::replace(normalised.begin(), normalised.end(), '\\', '/');
++    const fs::path path(normalised);
++    bool valid = !path.empty() && !path.is_absolute();
++    for (const auto& part : path)
++        valid = valid && part != "..";
++    if (!valid)
++    {
++        Msg("! Invalid shader resource name: %s", normalised.c_str());
++        return false;
++    }
++    result = path;
++    return true;
++}
++
++void check_locator_path(const fs::path& path)
++{
++    // CLocatorAPI::RegisterExternal uses a string256 for the complete path.
++    CHECK_OR_EXIT(path.string().size() < sizeof(string256),
++        "Shader resource path is too long for the engine: " + path.string());
++}
++
++Lookup resolve_in_root(const fs::path& root, const fs::path& relative, fs::path& result)
++{
++    fs::path canonical_root;
++    const auto root_status = shader_root(root, canonical_root);
++    if (root_status != Lookup::found)
++        return root_status;
++
++    const auto path = root / relative;
++    std::error_code error;
++    const auto status = fs::status(path, error);
++    if (error == std::errc::no_such_file_or_directory || error == std::errc::not_a_directory)
++        return Lookup::missing;
++    check_error(error, path);
++    if (!fs::exists(status))
++        return Lookup::missing;
++    if (!fs::is_regular_file(status))
++    {
++        Msg("! Invalid shader resource: %s", path.string().c_str());
++        return Lookup::invalid;
++    }
++
++    const auto canonical_path = fs::canonical(path, error);
++    check_error(error, path);
++    auto root_part = canonical_root.begin();
++    auto path_part = canonical_path.begin();
++    for (; root_part != canonical_root.end() && path_part != canonical_path.end(); ++root_part, ++path_part)
++        if (*root_part != *path_part)
++            break;
++    if (root_part != canonical_root.end())
++    {
++        Msg("! Shader resource escapes its allowed directory: %s", path.string().c_str());
++        return Lookup::invalid;
++    }
++    check_locator_path(canonical_path);
++    result = canonical_path;
++    return Lookup::found;
++}
++
++void add_scripts(const fs::path& folder, std::map<std::string, std::string>& scripts, bool required)
++{
++    fs::path canonical_root;
++    const auto root_status = shader_root(folder, canonical_root);
++    if (root_status != Lookup::found)
++    {
++        CHECK_OR_EXIT(root_status != Lookup::invalid && !required,
++            "Application shader directory is missing or invalid: " + folder.string());
++        return;
++    }
++
++    std::map<std::string, std::string> layer;
++    std::error_code error;
++    fs::directory_iterator it(canonical_root, error), end;
++    check_error(error, folder);
++    for (; it != end; it.increment(error))
++    {
++        check_error(error, folder);
++        const auto& entry = *it;
++        const std::string name = entry.path().filename().string();
++        if (name.size() < 2 || name.compare(name.size() - 2, 2, ".s") != 0)
++            continue;
++        fs::path path;
++        if (resolve_in_root(folder, name, path) != Lookup::found)
++            continue;
++        const std::string key = lowercase(name);
++        const auto inserted = layer.emplace(key, path.string());
++        CHECK_OR_EXIT(inserted.second, "Conflicting shader script names in " + folder.string() + ": " + name);
++    }
++    check_error(error, folder);
++    for (const auto& [name, path] : layer)
++        scripts[name] = path;
++}
++} // namespace
++
++bool release_shader_overlay_enabled()
++{
++    const int argc = *_NSGetArgc();
++    const char* const* argv = *_NSGetArgv();
++    for (int i = 1; i < argc; ++i)
++        if (strcmp(argv[i], "-release_shader_overlay") == 0)
++            return true;
++    return false;
++}
++
++bool release_shader_resources_ready()
++{
++    const auto app_root = application_shaders();
++    fs::path canonical_root;
++    if (shader_root(app_root, canonical_root) != Lookup::found)
++    {
++        Msg("! Application shader directory is missing or invalid: %s", app_root.string().c_str());
++        return false;
++    }
++
++    for (pcstr name : {"skin.h", "accum_sun_near.ps"})
++    {
++        xr_string path;
++        if (!resolve_release_shader(name, path))
++        {
++            Msg("! Required OpenGL shader is missing or invalid: %s or %s",
++                (game_shaders() / name).string().c_str(), (app_root / name).string().c_str());
++            return false;
++        }
++    }
++    return true;
++}
++
++bool resolve_release_shader(pcstr name, xr_string& result)
++{
++    result.clear();
++    fs::path relative;
++    if (!relative_shader_path(name, relative))
++        return false;
++    for (const auto& root : {game_shaders(), application_shaders()})
++    {
++        fs::path path;
++        auto status = resolve_in_root(root, relative, path);
++        if (status == Lookup::missing)
++            status = resolve_in_root(root, fs::path(lowercase(relative.string())), path);
++        if (status == Lookup::missing && lowercase(relative.string()) == "accum_volumetric_sun_normal.ps")
++        {
++            status = resolve_in_root(root, "accum_volumetric_sun_normal .ps", path);
++            if (status == Lookup::found)
++                Msg("* Using legacy shader resource name: %s", path.string().c_str());
++        }
++        if (status == Lookup::invalid)
++            return false;
++        if (status == Lookup::found)
++        {
++            result = path.string();
++            return true;
++        }
++    }
++    return false;
++}
++
++bool release_steep_shader_exists(pcstr name)
++{
++    const xr_string shader = xr_string(name) + "_steep.ps";
++    xr_string path;
++    return resolve_release_shader(shader.c_str(), path);
++}
++
++IReader* open_release_shader(pcstr name)
++{
++    xr_string path;
++    if (!resolve_release_shader(name, path))
++        return nullptr;
++    IReader* reader = FS.r_open(path.c_str());
++    CHECK_OR_EXIT(reader, std::string("Cannot open shader resource: ") + path.c_str());
++    return reader;
++}
++
++xr_vector<ReleaseShaderScript> list_release_shader_scripts()
++{
++    std::map<std::string, std::string> scripts;
++    add_scripts(application_shaders(), scripts, true);
++    add_scripts(game_shaders(), scripts, false);
++    xr_vector<ReleaseShaderScript> result;
++    for (const auto& [name, path] : scripts)
++        result.push_back({name.c_str(), path.c_str()});
++    return result;
++}
++} // namespace xray::render::render_gl
++#endif
+diff --git a/src/Layers/xrRenderPC_GL/ReleaseShaderFiles.h b/src/Layers/xrRenderPC_GL/ReleaseShaderFiles.h
+new file mode 100644
+--- /dev/null
++++ b/src/Layers/xrRenderPC_GL/ReleaseShaderFiles.h
+@@ -0,0 +1,19 @@
++#pragma once
++
++#if defined(XR_PLATFORM_APPLE) && !defined(DEBUG)
++namespace xray::render::render_gl
++{
++struct ReleaseShaderScript
++{
++    xr_string name;
++    xr_string path;
++};
++
++bool release_shader_overlay_enabled();
++bool release_shader_resources_ready();
++bool resolve_release_shader(pcstr name, xr_string& path);
++bool release_steep_shader_exists(pcstr name);
++IReader* open_release_shader(pcstr name);
++xr_vector<ReleaseShaderScript> list_release_shader_scripts();
++} // namespace xray::render::render_gl
++#endif
+diff --git a/src/Layers/xrRenderPC_GL/ReleaseShaderLua.cpp b/src/Layers/xrRenderPC_GL/ReleaseShaderLua.cpp
+new file mode 100644
+--- /dev/null
++++ b/src/Layers/xrRenderPC_GL/ReleaseShaderLua.cpp
+@@ -0,0 +1,271 @@
++#include "xrCore/stdafx.h"
++#include "ReleaseShaderLua.h"
++
++#if defined(XR_PLATFORM_APPLE) && !defined(DEBUG)
++#include <lua.hpp>
++
++#include <cctype>
++#include <set>
++#include <string>
++
++namespace xray::render::render_gl
++{
++namespace
++{
++std::string lowercase(const char* value)
++{
++    std::string result(value);
++    std::transform(result.begin(), result.end(), result.begin(),
++        [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
++    return result;
++}
++
++void install_lookup(lua_State* state, int table, int names);
++
++int namespace_index(lua_State* state)
++{
++    if (lua_type(state, 2) == LUA_TSTRING)
++    {
++        const auto key = lowercase(lua_tostring(state, 2));
++        lua_pushlstring(state, key.data(), key.size());
++        lua_rawget(state, lua_upvalueindex(1));
++        const bool known = !lua_isnil(state, -1);
++        lua_pop(state, 1);
++        if (known)
++        {
++            lua_pushlstring(state, key.data(), key.size());
++            lua_rawget(state, 1);
++            return 1;
++        }
++    }
++
++    if (lua_isfunction(state, lua_upvalueindex(2)))
++    {
++        lua_pushvalue(state, lua_upvalueindex(2));
++        lua_pushvalue(state, 1);
++        lua_pushvalue(state, 2);
++        lua_call(state, 2, 1);
++    }
++    else if (lua_istable(state, lua_upvalueindex(2)))
++    {
++        lua_pushvalue(state, 2);
++        lua_gettable(state, lua_upvalueindex(2));
++    }
++    else
++        lua_pushnil(state);
++    return 1;
++}
++
++int shader_environment_index(lua_State* state)
++{
++    if (lua_type(state, 2) != LUA_TSTRING)
++    {
++        lua_pushnil(state);
++        return 1;
++    }
++    const auto key = lowercase(lua_tostring(state, 2));
++    lua_pushlstring(state, key.data(), key.size());
++    lua_rawget(state, lua_upvalueindex(1));
++    const bool known = !lua_isnil(state, -1);
++    lua_pop(state, 1);
++    if (!known)
++    {
++        lua_pushnil(state);
++        return 1;
++    }
++    lua_pushlstring(state, key.data(), key.size());
++    lua_rawget(state, LUA_GLOBALSINDEX);
++    return 1;
++}
++
++int namespace_newindex(lua_State* state)
++{
++    bool conflict = false;
++    if (lua_type(state, 2) == LUA_TSTRING)
++    {
++        const char* original = lua_tostring(state, 2);
++        const auto key = lowercase(original);
++        lua_pushlstring(state, key.data(), key.size());
++        lua_rawget(state, lua_upvalueindex(1));
++        if (!lua_isnil(state, -1))
++        {
++            if (key != original)
++            {
++                lua_pushfstring(state, "Conflicting shader namespace '%s' (normalized: '%s')", original, key.c_str());
++                conflict = true;
++            }
++            else
++            {
++                if (lua_istable(state, 3))
++                    install_lookup(state, 3, lua_gettop(state));
++                lua_pop(state, 1);
++                lua_pushvalue(state, 2);
++                lua_pushvalue(state, 3);
++                lua_rawset(state, 1);
++                return 0;
++            }
++        }
++        else
++            lua_pop(state, 1);
++    }
++
++    if (conflict)
++        return lua_error(state);
++
++    if (lua_isfunction(state, lua_upvalueindex(2)))
++    {
++        lua_pushvalue(state, lua_upvalueindex(2));
++        lua_pushvalue(state, 1);
++        lua_pushvalue(state, 2);
++        lua_pushvalue(state, 3);
++        lua_call(state, 3, 0);
++    }
++    else if (lua_istable(state, lua_upvalueindex(2)))
++    {
++        lua_pushvalue(state, 2);
++        lua_pushvalue(state, 3);
++        lua_settable(state, lua_upvalueindex(2));
++    }
++    else
++    {
++        lua_pushvalue(state, 2);
++        lua_pushvalue(state, 3);
++        lua_rawset(state, 1);
++    }
++    return 0;
++}
++
++void install_lookup(lua_State* state, int table, int names)
++{
++    table = table < 0 && table > LUA_REGISTRYINDEX ? lua_gettop(state) + table + 1 : table;
++    names = names < 0 && names > LUA_REGISTRYINDEX ? lua_gettop(state) + names + 1 : names;
++    lua_pushnil(state);
++    if (!lua_next(state, names))
++        return;
++    lua_pop(state, 2);
++
++    if (!lua_getmetatable(state, table))
++        lua_newtable(state);
++    lua_pushvalue(state, names);
++    lua_getfield(state, -2, "__index");
++    lua_pushcclosure(state, namespace_index, 2);
++    lua_setfield(state, -2, "__index");
++    lua_pushvalue(state, names);
++    lua_getfield(state, -2, "__newindex");
++    lua_pushcclosure(state, namespace_newindex, 2);
++    lua_setfield(state, -2, "__newindex");
++    lua_setmetatable(state, table);
++
++    lua_pushnil(state);
++    while (lua_next(state, names))
++    {
++        lua_pushvalue(state, -2);
++        lua_rawget(state, table);
++        if (lua_istable(state, -1))
++            install_lookup(state, lua_gettop(state), lua_gettop(state) - 1);
++        lua_pop(state, 2);
++    }
++}
++} // namespace
++
++void normalize_release_shader_namespace(pstr name)
++{
++    for (; *name; ++name)
++        *name = static_cast<char>(std::tolower(static_cast<unsigned char>(*name)));
++}
++
++bool release_shader_namespace_available(lua_State* state, pcstr name)
++{
++    const std::string fullName(name);
++    const auto root = fullName.substr(0, fullName.find('.'));
++    lua_pushlstring(state, root.data(), root.size());
++    lua_rawget(state, LUA_GLOBALSINDEX);
++    const bool available = lua_isnil(state, -1);
++    lua_pop(state, 1);
++    return available;
++}
++
++bool setup_release_shader_namespaces(lua_State* state, const xr_vector<ReleaseShaderScript>& scripts, xr_string& error)
++{
++    constexpr pcstr fallbackName = "__xr_shader_namespace_index";
++    std::set<std::string> roots;
++    for (const auto& script : scripts)
++    {
++        std::string name = lowercase(script.name.c_str());
++        name.resize(name.size() - 2);
++        if (name.empty())
++            continue;
++        const auto root = name.substr(0, name.find('.'));
++        if (root.empty() || root == fallbackName || !roots.insert(root).second)
++        {
++            error = "Conflicting shader namespace: " + name;
++            return false;
++        }
++    }
++
++    lua_pushstring(state, fallbackName);
++    lua_rawget(state, LUA_GLOBALSINDEX);
++    const bool fallbackAvailable = lua_isnil(state, -1);
++    lua_pop(state, 1);
++    if (!fallbackAvailable)
++    {
++        error = "Shader namespace lookup conflicts with an existing Lua global";
++        return false;
++    }
++
++    lua_pushnil(state);
++    while (lua_next(state, LUA_GLOBALSINDEX))
++    {
++        if (lua_type(state, -2) == LUA_TSTRING)
++        {
++            const auto key = lowercase(lua_tostring(state, -2));
++            if (roots.count(key))
++            {
++                error = "Shader namespace conflicts with existing Lua global: " + key;
++                lua_pop(state, 2);
++                return false;
++            }
++        }
++        lua_pop(state, 1);
++    }
++
++    lua_newtable(state);
++    const int rootTable = lua_gettop(state);
++    for (const auto& script : scripts)
++    {
++        std::string name = lowercase(script.name.c_str());
++        name.resize(name.size() - 2);
++        if (name.empty())
++            continue;
++        lua_pushvalue(state, rootTable);
++        size_t start = 0;
++        for (;;)
++        {
++            const size_t end = name.find('.', start);
++            const auto component = name.substr(start, end - start);
++            if (component.empty())
++            {
++                error = "Invalid shader namespace: " + name;
++                lua_pop(state, 2);
++                return false;
++            }
++            lua_newtable(state);
++            lua_pushvalue(state, -1);
++            lua_setfield(state, -3, component.c_str());
++            lua_remove(state, -2);
++            if (end == std::string::npos)
++                break;
++            start = end + 1;
++        }
++        lua_pop(state, 1);
++    }
++    lua_pushstring(state, fallbackName);
++    lua_pushvalue(state, rootTable);
++    lua_pushcclosure(state, shader_environment_index, 1);
++    lua_rawset(state, LUA_GLOBALSINDEX);
++    install_lookup(state, LUA_GLOBALSINDEX, rootTable);
++    lua_pop(state, 1);
++    return true;
++}
++} // namespace xray::render::render_gl
++#endif
+diff --git a/src/Layers/xrRenderPC_GL/ReleaseShaderLua.h b/src/Layers/xrRenderPC_GL/ReleaseShaderLua.h
+new file mode 100644
+--- /dev/null
++++ b/src/Layers/xrRenderPC_GL/ReleaseShaderLua.h
+@@ -0,0 +1,14 @@
++#pragma once
++
++#include "ReleaseShaderFiles.h"
++
++#if defined(XR_PLATFORM_APPLE) && !defined(DEBUG)
++struct lua_State;
++
++namespace xray::render::render_gl
++{
++void normalize_release_shader_namespace(pstr name);
++bool setup_release_shader_namespaces(lua_State* state, const xr_vector<ReleaseShaderScript>& scripts, xr_string& error);
++bool release_shader_namespace_available(lua_State* state, pcstr name);
++} // namespace xray::render::render_gl
++#endif
+diff --git a/src/Layers/xrRenderPC_GL/rgl_shaders.cpp b/src/Layers/xrRenderPC_GL/rgl_shaders.cpp
+index ceb4d5abd48786924394e4aad09ba4f45ecc33b8..13a19865772212d3faf4afe7323f638ad43e1e0e 100644
+--- a/src/Layers/xrRenderPC_GL/rgl_shaders.cpp
++++ b/src/Layers/xrRenderPC_GL/rgl_shaders.cpp
+@@ -6,6 +6,7 @@
+ 
+ #include "Layers/xrRender/ShaderResourceTraits.h"
+ #include "xrCore/FileCRC32.h"
++#include "ReleaseShaderFiles.h"
+ 
+ namespace xray::render::RENDER_NAMESPACE
+ {
+@@ -133,6 +134,16 @@ public:
+     [[nodiscard]] auto get() const { return m_sources; }
+     [[nodiscard]] auto length() const { return m_sources_lines; }
+ 
++#if defined(XR_PLATFORM_APPLE) && !defined(DEBUG)
++    [[nodiscard]] u32 source_crc() const
++    {
++        u32 value = 0;
++        for (pcstr source : m_source)
++            value = crc32(source, xr_strlen(source), value);
++        return value;
++    }
++#endif
++
+     void compile(IReader* file, shader_options_holder& options)
+     {
+         load_includes(file);
+@@ -172,7 +183,13 @@ private:
+                 *sep = '\\';
+ 
+             // Open and read file, recursively load includes
+-            IReader* R = FS.r_open(path);
++            IReader* R;
++#if defined(XR_PLATFORM_APPLE) && !defined(DEBUG)
++            if (release_shader_overlay_enabled())
++                R = open_release_shader(fn);
++            else
++#endif
++                R = FS.r_open(path);
+             R_ASSERT2(R, path);
+             load_includes(R);
+             FS.r_close(R);
+@@ -498,6 +515,8 @@ HRESULT CRender::shader_compile(pcstr name, IReader* fs, pcstr pFunctionName,
+     strncpy_s(extension, pTarget, 2);
+ 
+     u32 fileCrc = 0;
++    shader_sources_manager sources;
++    bool sourcesReady = false;
+     string_path filename, full_path{};
+     strconcat(sizeof(filename), filename, "gl" DELIMITER, name, ".", extension, DELIMITER, sh_name.c_str());
+     if (GLAD_GL_ARB_get_program_binary && GLAD_GL_ARB_separate_shader_objects)
+@@ -506,10 +525,20 @@ HRESULT CRender::shader_compile(pcstr name, IReader* fs, pcstr pFunctionName,
+         strconcat(sizeof(file), file, "shaders_cache_oxr" DELIMITER, filename);
+         FS.update_path(full_path, "$app_data_root$", file);
+ 
+-        string_path shadersFolder;
+-        FS.update_path(shadersFolder, "$game_shaders$", RImplementation.getShaderPath());
+-
+-        getFileCrc32(fs, shadersFolder, fileCrc);
++#if defined(XR_PLATFORM_APPLE) && !defined(DEBUG)
++        if (release_shader_overlay_enabled())
++        {
++            sources.compile(fs, options);
++            fileCrc = sources.source_crc();
++            sourcesReady = true;
++        }
++        else
++#endif
++        {
++            string_path shadersFolder;
++            FS.update_path(shadersFolder, "$game_shaders$", RImplementation.getShaderPath());
++            getFileCrc32(fs, shadersFolder, fileCrc);
++        }
+         fs->seek(0);
+     }
+ 
+@@ -555,8 +584,8 @@ HRESULT CRender::shader_compile(pcstr name, IReader* fs, pcstr pFunctionName,
+         Log("- Compile shader:", filename);
+ #endif
+         // Compile sources list
+-        shader_sources_manager sources;
+-        sources.compile(fs, options);
++        if (!sourcesReady)
++            sources.compile(fs, options);
+ 
+         // Compile the shader from sources
+ #ifdef XR_PLATFORM_WEB
+@@ -602,6 +631,10 @@ HRESULT CRender::shader_compile(pcstr name, IReader* fs, pcstr pFunctionName,
+     if (program)
+         return S_OK;
+ 
++#if defined(XR_PLATFORM_APPLE) && !defined(DEBUG)
++    if (release_shader_overlay_enabled())
++        return static_cast<s32>(E_FAIL); // HRESULT is a 64-bit long on macOS.
++#endif
+     return E_FAIL;
+ }
+ } // namespace xray::render::RENDER_NAMESPACE
+diff --git a/src/Layers/xrRenderPC_GL/xrRender_GL.cpp b/src/Layers/xrRenderPC_GL/xrRender_GL.cpp
+index e7ef34d46639bce5e0d46cee140afb5a167cb723..60013966af2d497efb269f22003535d912266227 100644
+--- a/src/Layers/xrRenderPC_GL/xrRender_GL.cpp
++++ b/src/Layers/xrRenderPC_GL/xrRender_GL.cpp
+@@ -6,6 +6,7 @@
+ #include "Layers/xrRender/D3DUtils.h"
+ 
+ #include "Include/xrRender/xrRender.h"
++#include "ReleaseShaderFiles.h"
+ 
+ namespace xray::render::RENDER_NAMESPACE
+ {
+@@ -51,7 +52,14 @@ public:
+     bool CheckGameRequirements() override
+     {
+         // Check if shaders are available
+-        if (!FS.exist("$game_shaders$", RImplementation.getShaderPath()))
++        bool shadersAvailable;
++#if defined(XR_PLATFORM_APPLE) && !defined(DEBUG)
++        if (release_shader_overlay_enabled())
++            shadersAvailable = release_shader_resources_ready();
++        else
++#endif
++            shadersAvailable = FS.exist("$game_shaders$", RImplementation.getShaderPath());
++        if (!shadersAvailable)
+         {
+             Log("~ No shaders found for OpenGL");
+             return false;
+diff --git a/src/Layers/xrRender_R2/r2_R_sun_support.h b/src/Layers/xrRender_R2/r2_R_sun_support.h
+index 86a3f8632987a889d8ef18ca280eef5ce07f5940..224ccc362ef67049e5d17799d73c996b999bfa39 100644
+--- a/src/Layers/xrRender_R2/r2_R_sun_support.h
++++ b/src/Layers/xrRender_R2/r2_R_sun_support.h
+@@ -613,6 +613,14 @@ public:
+     xr_vector<Fvector3> points;
+     xr_vector<_poly> polys;
+     xr_vector<_edge> edges;
++    Fvector3 debug_position_offset{0.f, 0.f, 0.f};
++
++    Fvector3 debug_world_position(const Fvector3& position) const
++    {
++        Fvector3 result = position;
++        result.add(debug_position_offset);
++        return result;
++    }
+ 
+ public:
+     void compute_planes()
+@@ -665,7 +673,25 @@ public:
+                 p230.build(p2, p3, p0);
+                 Fplane p301;
+                 p301.build(p3, p0, p1);
+-                VERIFY(p012.n.similar(p123.n) && p012.n.similar(p230.n) && p012.n.similar(p301.n));
++                const bool normalsMatch =
++                    p012.n.similar(p123.n) && p012.n.similar(p230.n) && p012.n.similar(p301.n);
++                if (!normalsMatch)
++                {
++                    Msg("[CONVEX VOLUME] inconsistent face normals face=%d indices=%d,%d,%d,%d",
++                        it, P.points[0], P.points[1], P.points[2], P.points[3]);
++                    for (int point : P.points)
++                    {
++                        const Fvector3 position = debug_world_position(points[point]);
++                        Msg("[CONVEX VOLUME] point[%d]=%a %a %a", point,
++                                (double)position.x, (double)position.y, (double)position.z);
++                    }
++                    Msg("[CONVEX VOLUME] n012=%a %a %a n123=%a %a %a n230=%a %a %a n301=%a %a %a",
++                        (double)p012.n.x, (double)p012.n.y, (double)p012.n.z,
++                        (double)p123.n.x, (double)p123.n.y, (double)p123.n.z,
++                        (double)p230.n.x, (double)p230.n.y, (double)p230.n.z,
++                        (double)p301.n.x, (double)p301.n.y, (double)p301.n.z);
++                }
++                VERIFY(normalsMatch);
+             }
+         }
+     }
+@@ -714,7 +740,9 @@ public:
+                 if (!found)
+                 {
+                     if constexpr (_debug)
+-                        T.dbg_addline(points[E.p0], points[E.p1], color_rgba(255, 0, 0, 255));
++                        T.dbg_addline(
++                            debug_world_position(points[E.p0]), debug_world_position(points[E.p1]),
++                            color_rgba(255, 0, 0, 255));
+                     edges.emplace_back(std::move(E));
+                 }
+             }
+@@ -734,7 +762,9 @@ public:
+                 continue;
+             _edge& E = edges[e];
+             if constexpr (_debug)
+-                T.dbg_addline(points[E.p0], points[E.p1], color_rgba(255, 255, 255, 255));
++                T.dbg_addline(
++                    debug_world_position(points[E.p0]), debug_world_position(points[E.p1]),
++                    color_rgba(255, 255, 255, 255));
+             Fvector3 point;
+             points.emplace_back(point.sub(points[E.p0], direction));
+             points.emplace_back(point.sub(points[E.p1], direction));
+@@ -746,8 +776,15 @@ public:
+             P.points.emplace_back(pend - 2); // p0 mod
+             if constexpr (_debug)
+             {
+-                T.dbg_addline(points[E.p0], point.mad(points[E.p0], direction, -1000), color_rgba(0, 255, 0, 255));
+-                T.dbg_addline(points[E.p1], point.mad(points[E.p1], direction, -1000), color_rgba(0, 255, 0, 255));
++                Fvector3 end;
++                end.mad(points[E.p0], direction, -1000);
++                T.dbg_addline(
++                    debug_world_position(points[E.p0]), debug_world_position(end),
++                    color_rgba(0, 255, 0, 255));
++                end.mad(points[E.p1], direction, -1000);
++                T.dbg_addline(
++                    debug_world_position(points[E.p1]), debug_world_position(end),
++                    color_rgba(0, 255, 0, 255));
+             }
+         }
+ 
+@@ -824,7 +861,22 @@ public:
+         compute_planes();
+ 
+         for (u32 i = 0; i < LIGHT_CUBOIDSIDEPOLYS_COUNT; i++)
+-            VERIFY(light_cuboid_polys[i].plane.classify(light_ray.P) > 0);
++        {
++            const Fplane& plane = light_cuboid_polys[i].plane;
++            const float side = plane.classify(light_ray.P);
++
++            if (!(side > 0.f))
++            {
++                Msg("[SUN PLANE DEBUG FIRST] plane=%u side=%a", i, (double)side);
++                Msg("[SUN PLANE DEBUG FIRST] P=%a %a %a",
++                    (double)light_ray.P.x, (double)light_ray.P.y, (double)light_ray.P.z);
++                Msg("[SUN PLANE DEBUG FIRST] N=%a %a %a d=%a",
++                    (double)plane.n.x, (double)plane.n.y,
++                    (double)plane.n.z, (double)plane.d);
++            }
++
++            VERIFY(side > 0.f);
++        }
+ 
+         int align_planes[2];
+         int align_planes_count = 0;
+@@ -970,7 +1022,24 @@ public:
+             Fplane& plane = dest.emplace_back(light_cuboid_polys[i].plane);
+             plane.n.mul(-1);
+             plane.d *= -1;
+-            VERIFY(light_cuboid_polys[i].plane.classify(light_ray.P) > 0);
++
++            const Fplane& debug_plane = light_cuboid_polys[i].plane;
++            const float debug_side = debug_plane.classify(light_ray.P);
++
++            if (!(debug_side > 0.f))
++            {
++                Msg("[SUN PLANE DEBUG FINAL] plane=%u side=%a", i, (double)debug_side);
++                Msg("[SUN PLANE DEBUG FINAL] P=%a %a %a",
++                    (double)light_ray.P.x, (double)light_ray.P.y, (double)light_ray.P.z);
++                Msg("[SUN PLANE DEBUG FINAL] N=%a %a %a d=%a",
++                    (double)debug_plane.n.x, (double)debug_plane.n.y,
++                    (double)debug_plane.n.z, (double)debug_plane.d);
++                Msg("[SUN PLANE DEBUG FINAL] translation=%a %a %a",
++                    (double)translation.x, (double)translation.y,
++                    (double)translation.z);
++            }
++
++            VERIFY(debug_side > 0.f);
+         }
+ 
+         // Compute ray intersection with light model, this is needed to next cascade to start it's placement.
+diff --git a/src/Layers/xrRender_R2/r3_R_rain.cpp b/src/Layers/xrRender_R2/r3_R_rain.cpp
+index 7eff209ebf8997c085f4be151c5746e06b8e0181..6f668ea6272ee51664efce9c797b8dab705483d4 100644
+--- a/src/Layers/xrRender_R2/r3_R_rain.cpp
++++ b/src/Layers/xrRender_R2/r3_R_rain.cpp
+@@ -4,6 +4,7 @@
+ 
+ #include "xrEngine/IGame_Persistent.h"
+ #include "xrEngine/IRenderable.h"
++#include "xrEngine/Rain.h"
+ #include "Layers/xrRender/FBasicVisual.h"
+ 
+ #if defined(USE_DX11)
+@@ -57,6 +58,9 @@ void render_rain::init()
+     o.active &= !Device.vCameraPositionSaved.similar(Device.vCameraPosition, EPS_L) ||
+         !Device.vCameraDirectionSaved.similar(Device.vCameraDirection, EPS_L);
+ 
++    if (o.active && IsRainOccluded())
++        o.active = false;
++
+     if (!o.active)
+         return;
+ 
+@@ -87,7 +91,10 @@ void render_rain::calculate()
+     {
+         const float fRainFar = ps_r3_dyn_wet_surf_far;
+         ex_project.build_projection(deg2rad(Device.fFOV /* * Device.fASPECT*/), Device.fASPECT, VIEWPORT_NEAR, fRainFar);
+-        ex_full.mul(ex_project, Device.mView);
++        // Keep the near-frustum vertices close to the origin while deriving caster planes.
++        Fmatrix camera_relative_view = Device.mView;
++        camera_relative_view._41 = camera_relative_view._42 = camera_relative_view._43 = 0.f;
++        ex_full.mul(ex_project, camera_relative_view);
+ #if defined(USE_DX11)
+         XMStoreFloat4x4(reinterpret_cast<XMFLOAT4X4*>(&ex_full_inverse),
+             XMMatrixInverse(nullptr, XMLoadFloat4x4(reinterpret_cast<XMFLOAT4X4*>(&ex_full))));
+@@ -125,6 +132,7 @@ void render_rain::calculate()
+ #endif
+         t_volume hull;
+         {
++            hull.debug_position_offset = Device.vCameraPosition;
+             hull.points.reserve(9);
+             for (int p = 0; p < 8; p++)
+             {
+@@ -140,6 +148,9 @@ void render_rain::calculate()
+         }
+         // hull.compute_caster_model	(cull_planes,fuckingsun->direction);
+         hull.compute_caster_model(cull_planes, RainLight.direction);
++        // The hull is camera-relative; culling planes must be world-relative.
++        for (Fplane& plane : cull_planes)
++            plane.d -= plane.n.dotproduct(Device.vCameraPosition);
+ #ifdef _DEBUG
+         for (u32 it = 0; it < cull_planes.size(); it++)
+             RImplementation.Target->dbg_addplane(cull_planes[it], 0xffffffff);
+@@ -337,6 +348,9 @@ void render_rain::flush()
+     if (rain_factor < EPS_L)
+         return;
+ 
++    if (IsRainOccluded())
++        return;
++
+     auto& cmd_list_imm = RImplementation.get_imm_context().cmd_list;
+ 
+ #if defined(USE_DX11)
+diff --git a/src/Layers/xrRender_R2/r3_rendertarget_draw_rain.cpp b/src/Layers/xrRender_R2/r3_rendertarget_draw_rain.cpp
+index 7c8cb88902088a9085ccca4b8994975255b89d67..2c74f169804551a2e67dce6a3ec74a3245c13f25 100644
+--- a/src/Layers/xrRender_R2/r3_rendertarget_draw_rain.cpp
++++ b/src/Layers/xrRender_R2/r3_rendertarget_draw_rain.cpp
+@@ -2,6 +2,8 @@
+ 
+ namespace xray::render::RENDER_NAMESPACE
+ {
++constexpr float character_wetness_scale = 0.7f;
++
+ void CRenderTarget::draw_rain(CBackend& cmd_list, light& RainSetup)
+ {
+     float fRainFactor = g_pGamePersistent->Environment().CurrentEnv.rain_density;
+@@ -237,26 +239,30 @@ void CRenderTarget::draw_rain(CBackend& cmd_list, light& RainSetup)
+         u_setrt(cmd_list, rt_Accumulator, nullptr, nullptr, rt_MSAADepth);
+ 
+         // u_setrt	(rt_Normal,NULL,NULL,get_base_zb());
+-        cmd_list.set_Element(s_rain->E[1]);
+-        cmd_list.set_c("Ldynamic_dir", L_dir.x, L_dir.y, L_dir.z, 0.f);
+-        cmd_list.set_c("WorldX", W_dirX.x, W_dirX.y, W_dirX.z, 0.f);
+-        cmd_list.set_c("WorldZ", W_dirZ.x, W_dirZ.y, W_dirZ.z, 0.f);
+-        cmd_list.set_c("m_shadow", m_shadow);
+-        cmd_list.set_c("m_sunmask", m_clouds_shadow);
+-        cmd_list.set_c("RainDensity", fRainFactor, 0.f, 0.f, 0.f);
+-        cmd_list.set_c("RainFallof", ps_r3_dyn_wet_surf_near, ps_r3_dyn_wet_surf_far, 0.f, 0.f);
+-        if (!RImplementation.o.msaa)
++        const auto render_patch_normals = [&](float rain_density, bool character_pixels)
+         {
+-            cmd_list.set_Stencil(TRUE, D3DCMP_EQUAL, 0x01, 0x01, 0);
+-            cmd_list.Render(D3DPT_TRIANGLELIST, Offset, 0, 3, 0, 1);
+-        }
+-        else
+-        {
+-            // per pixel execution
+-            cmd_list.set_Stencil(TRUE, D3DCMP_EQUAL, 0x01, 0x81, 0);
++            const u32 stencil_ref = character_pixels ? 0x03 : 0x01;
++            cmd_list.set_Element(s_rain->E[1]);
++            cmd_list.set_c("Ldynamic_dir", L_dir.x, L_dir.y, L_dir.z, 0.f);
++            cmd_list.set_c("WorldX", W_dirX.x, W_dirX.y, W_dirX.z, 0.f);
++            cmd_list.set_c("WorldZ", W_dirZ.x, W_dirZ.y, W_dirZ.z, 0.f);
++            cmd_list.set_c("m_shadow", m_shadow);
++            cmd_list.set_c("m_sunmask", m_clouds_shadow);
++            cmd_list.set_c("RainDensity", rain_density, 0.f, 0.f, 0.f);
++            cmd_list.set_c("RainFallof", ps_r3_dyn_wet_surf_near, ps_r3_dyn_wet_surf_far, 0.f, 0.f);
++            if (!RImplementation.o.msaa)
++            {
++                cmd_list.set_Stencil(TRUE, D3DCMP_EQUAL, stencil_ref, 0x03, 0);
++                cmd_list.Render(D3DPT_TRIANGLELIST, Offset, 0, 3, 0, 1);
++                return;
++            }
++
++            // Per-pixel pass for non-edge samples, split by the character stencil bit.
++            cmd_list.set_Stencil(TRUE, D3DCMP_EQUAL, stencil_ref, 0x83, 0);
+             cmd_list.Render(D3DPT_TRIANGLELIST, Offset, 0, 3, 0, 1);
+ 
+             // per sample
++            const u32 edge_stencil_ref = stencil_ref | 0x80;
+             if (RImplementation.o.msaa_opt)
+             {
+                 cmd_list.set_Element(s_rain_msaa[0]->E[0]);
+@@ -265,10 +271,10 @@ void CRenderTarget::draw_rain(CBackend& cmd_list, light& RainSetup)
+                 cmd_list.set_c("WorldZ", W_dirZ.x, W_dirZ.y, W_dirZ.z, 0.f);
+                 cmd_list.set_c("m_shadow", m_shadow);
+                 cmd_list.set_c("m_sunmask", m_clouds_shadow);
+-                cmd_list.set_c("RainDensity", fRainFactor, 0.f, 0.f, 0.f);
++                cmd_list.set_c("RainDensity", rain_density, 0.f, 0.f, 0.f);
+                 cmd_list.set_c("RainFallof", ps_r3_dyn_wet_surf_near, ps_r3_dyn_wet_surf_far, 0.f, 0.f);
+                 cmd_list.set_CullMode(CULL_NONE);
+-                cmd_list.set_Stencil(TRUE, D3DCMP_EQUAL, 0x81, 0x81, 0);
++                cmd_list.set_Stencil(TRUE, D3DCMP_EQUAL, edge_stencil_ref, 0x83, 0);
+                 cmd_list.Render(D3DPT_TRIANGLELIST, Offset, 0, 3, 0, 1);
+             }
+             else
+@@ -282,11 +288,11 @@ void CRenderTarget::draw_rain(CBackend& cmd_list, light& RainSetup)
+                     cmd_list.set_c("WorldZ", W_dirZ.x, W_dirZ.y, W_dirZ.z, 0.f);
+                     cmd_list.set_c("m_shadow", m_shadow);
+                     cmd_list.set_c("m_sunmask", m_clouds_shadow);
+-                    cmd_list.set_c("RainDensity", fRainFactor, 0.f, 0.f, 0.f);
++                    cmd_list.set_c("RainDensity", rain_density, 0.f, 0.f, 0.f);
+                     cmd_list.set_c("RainFallof", ps_r3_dyn_wet_surf_near, ps_r3_dyn_wet_surf_far, 0.f, 0.f);
+                     cmd_list.StateManager.SetSampleMask(u32(1) << i);
+                     cmd_list.set_CullMode(CULL_NONE);
+-                    cmd_list.set_Stencil(TRUE, D3DCMP_EQUAL, 0x81, 0x81, 0);
++                    cmd_list.set_Stencil(TRUE, D3DCMP_EQUAL, edge_stencil_ref, 0x83, 0);
+                     cmd_list.Render(D3DPT_TRIANGLELIST, Offset, 0, 3, 0, 1);
+                 }
+                 cmd_list.StateManager.SetSampleMask(0xffffffff);
+@@ -296,7 +302,10 @@ void CRenderTarget::draw_rain(CBackend& cmd_list, light& RainSetup)
+ #   error No graphics API selected or enabled!
+ #endif
+             }
+-        }
++        };
++
++        render_patch_normals(fRainFactor, false);
++        render_patch_normals(fRainFactor * character_wetness_scale, true);
+ 
+         //	Apply normal
+         cmd_list.set_Element(s_rain->E[2]);

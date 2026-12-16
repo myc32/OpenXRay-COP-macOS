@@ -1,0 +1,2373 @@
+diff --git a/res/CMakeLists.txt b/res/CMakeLists.txt
+index 190aead51858b4927f8216aa67b626197461f6f5..25fec7e141e5074093463f1c824bc6e0fbb1e186 100644
+--- a/res/CMakeLists.txt
++++ b/res/CMakeLists.txt
+@@ -1,5 +1,8 @@
+ project(xrGamedata)
+ 
+-install(FILES fsgame.ltx DESTINATION ${CMAKE_INSTALL_DATAROOTDIR}/openxray) 
+-
+-install(DIRECTORY gamedata DESTINATION ${CMAKE_INSTALL_DATAROOTDIR}/openxray)
++if (APPLE AND XRAY_MACOS_PORTABLE)
++    install(FILES fsgame.ltx DESTINATION game)
++else()
++    install(FILES fsgame.ltx DESTINATION ${CMAKE_INSTALL_DATAROOTDIR}/openxray)
++    install(DIRECTORY gamedata DESTINATION ${CMAKE_INSTALL_DATAROOTDIR}/openxray)
++endif()
+diff --git a/src/utils/CMakeLists.txt b/src/utils/CMakeLists.txt
+index c17a168a0380ef83e0f3f6ff990aa8cb1f6de639..c627ccec7a83f017880da3a3db8042c0bfa5b101 100644
+--- a/src/utils/CMakeLists.txt
++++ b/src/utils/CMakeLists.txt
+@@ -1 +1,3 @@
+ add_subdirectory(xrMiscMath)
++
++add_subdirectory(xrUnpacker)
+diff --git a/src/utils/xrCompress/StdAfx.h b/src/utils/xrCompress/StdAfx.h
+index a790608331af125e13f7bcd3c22f48098ee0b640..eaa6ef828d1acb899372e2b1f7225884e69f6577 100644
+--- a/src/utils/xrCompress/StdAfx.h
++++ b/src/utils/xrCompress/StdAfx.h
+@@ -2,5 +2,4 @@
+ 
+ #include "Common/Common.hpp"
+ #include "xrCore/xrCore.h"
+-
+-#include "lzo/lzo1x.h"
++#include "xrCore/Compression/lzo_compressor.h"
+diff --git a/src/utils/xrCompress/main.cpp b/src/utils/xrCompress/main.cpp
+index ad57a582f74accf6e69a2b23c9000cd72ace08a9..e62f6f65bd8b8773fc06036f6348fccb9947eb37 100644
+--- a/src/utils/xrCompress/main.cpp
++++ b/src/utils/xrCompress/main.cpp
+@@ -1,105 +1,220 @@
+ #include "stdafx.h"
+ #include "xrCompress.h"
+ 
++#include <filesystem>
++#include <fstream>
++#include <iostream>
++#include <string>
++#include <algorithm>
++
+ extern int ProcessDifference();
+ 
+-int __cdecl main(int argc, char* argv[])
++namespace fs = std::filesystem;
++
++static std::string Normalize(std::string s)
+ {
+-    cpcstr params = GetCommandLine();
++    std::replace(s.begin(), s.end(), '\\', '/');
++    while (!s.empty() && s.front() == '/')
++        s.erase(s.begin());
++    return s;
++}
+ 
+-    xrDebug::Initialize(params);
+-    Core.Initialize("xrCompress", nullptr, false);
+-    printf("\n\n");
++static bool IsConfigFile(const std::string& name)
++{
++    return name.rfind("config/", 0) == 0 ||
++           name == "config";
++}
+ 
++static int UnpackArchive(
++    const char* archivePath,
++    const char* gameRoot,
++    const char* outputPath)
++{
++    fs::path archive = fs::absolute(archivePath);
++    fs::path root = fs::absolute(gameRoot);
++    fs::path output = fs::absolute(outputPath);
++    fs::path temp = output / ".xr_unpacker_vfs";
+ 
+-    if (strstr(params, "-diff"))
++    if (!fs::exists(archive) || !fs::is_regular_file(archive))
+     {
+-        ProcessDifference();
++        std::cerr << "Archive not found: " << archive << '\n';
++        return 1;
+     }
+-    else
++
++    if (!fs::is_directory(root))
+     {
+-        if (argc < 2)
++        std::cerr << "Game directory not found: " << root << '\n';
++        return 1;
++    }
++
++    fs::create_directories(output);
++    fs::create_directories(temp);
++
++    // Initialize an isolated VFS. Do not scan the whole game directory.
++    FS._initialize(CLocatorAPI::flTargetFolderOnly, temp.c_str());
++
++    // Register the game root without recursively loading other archives.
++    FS.append_path("$fs_root$", root.c_str(), nullptr, false);
++
++    std::cout << "Opening archive: " << archive << '\n';
++
++    FS.ProcessArchive(archive.c_str());
++
++    if (FS.m_archives.empty())
++    {
++        std::cerr << "Archive was not registered.\n";
++        return 1;
++    }
++
++    auto& A = FS.m_archives.back();
++
++    // ProcessArchive may leave an archive closed when auto_load is false.
++    // Reopen it before explicitly loading its index.
++    if (A.hSrcFile < 0)
++    {
++        A.hSrcFile = 0;
++        FS.LoadArchive(A, "gamedata/");
++    }
++
++    // List files registered under the archive's gamedata entry point.
++    auto* files = FS.file_list_open(
++        "$fs_root$", "gamedata/", FS_ListFiles);
++
++    if (!files)
++    {
++        std::cerr << "Could not list archive files.\n";
++        return 1;
++    }
++
++    size_t extracted = 0;
++    size_t failed = 0;
++
++    for (const auto& item : *files)
++    {
++        std::string relative = Normalize(item);
++
++        if (!IsConfigFile(relative))
++            continue;
++
++        fs::path relativePath(relative);
++
++        // Reject unsafe paths.
++        bool unsafe = relativePath.is_absolute();
++        for (const auto& part : relativePath)
+         {
+-            printf("ERROR: u must pass folder name as parameter.\n");
+-            printf("-diff /? option to get information about creating difference.\n");
+-            printf("-xdb	- pack files into .xdb format\n");
+-            printf("-fast	- fast compression.\n");
+-            printf("-store	- store files. No compression.\n");
+-            printf("-max_size <MB>       - set maximum archive size. Default: [%zu MB]\n", xrCompressor::XRP_MAX_SIZE);
+-            printf("-filename <file_name.xdb> - full name of the archive (with extension) to be created by the compressor");
+-            printf("-ltx <file_name.ltx> - pathes to compress.\n");
+-            printf("\n");
+-            printf("LTX format:\n");
+-            printf("	[config]\n");
+-            printf("	;<path>     = <recurse>\n");
+-            printf("	.\\         = false\n");
+-            printf("	textures    = true\n");
+-
+-            Core._destroy();
+-            return 3;
++            if (part == "..")
++                unsafe = true;
+         }
+ 
+-        string_path folder;
+-        strconcat(sizeof(folder), folder, argv[1], "\\");
+-        _strlwr_s(folder, sizeof(folder));
+-        printf("\nCompressing files (%s)...\n\n", folder);
++        if (unsafe)
++        {
++            std::cerr << "Skipped unsafe path: " << relative << '\n';
++            ++failed;
++            continue;
++        }
++
++        std::string virtualPath = "gamedata/" + relative;
+ 
+-        FS._initialize(CLocatorAPI::flTargetFolderOnly, folder);
+-        FS.append_path("$working_folder$", "", nullptr, false);
++        IReader* reader = FS.r_open("$fs_root$", virtualPath.c_str());
+ 
+-        xrCompressor C;
++        if (!reader)
++        {
++            std::cerr << "Cannot read: " << relative << '\n';
++            ++failed;
++            continue;
++        }
+ 
+-        C.SetStoreFiles(nullptr != strstr(params, "-store"));
+-        C.SetFastMode(nullptr != strstr(params, "-fast"));
+-        C.SetPackingToXDB(nullptr != strstr(params, "-xdb"));
+-        C.SetTargetName(argv[1]);
++        fs::path destination = output / "gamedata" / relativePath;
+ 
+-        if (strstr(params, "-filename"))
++        std::error_code ec;
++        fs::create_directories(destination.parent_path(), ec);
++
++        if (ec)
+         {
+-            string64 pack_name;
+-            if (1 == sscanf(strstr(params, "-filename ") + 10, "%[^ ] ", pack_name))
+-                C.SetOutputName(pack_name);
++            std::cerr << "Cannot create directory: "
++                      << destination.parent_path() << '\n';
++            FS.r_close(reader);
++            ++failed;
++            continue;
+         }
+ 
+-        if (strstr(params, "-max_size"))
++        std::ofstream file(destination, std::ios::binary);
++
++        if (!file)
+         {
+-            u32 size{};
+-            if (1 == sscanf(strstr(params, "-max_size ") + 9, "%u", &size))
+-            {
+-                const size_t final_size = 1024 * 1024 * size_t(size);
+-                C.SetMaxVolumeSize(final_size);
+-            }
++            std::cerr << "Cannot write: " << destination << '\n';
++            FS.r_close(reader);
++            ++failed;
++            continue;
+         }
+ 
+-        if (strstr(params, "-ltx"))
++        file.write(
++            static_cast<const char*>(reader->pointer()),
++            static_cast<std::streamsize>(reader->length()));
++
++        bool success = file.good();
++
++        file.close();
++        FS.r_close(reader);
++
++        if (success)
+         {
+-            string64 ltx_name;
+-            if (1 == sscanf(strstr(params, "-ltx ") + 5, "%[^ ] ", ltx_name))
+-            {
+-                CInifile ini(ltx_name);
+-                printf("Processing LTX...\n");
+-                C.ProcessLTX(ini);
+-            }
+-            else
+-            {
+-                Log("Couldn't process -ltx key, aborting...");
+-            }
++            ++extracted;
++            std::cout << "[OK] " << relative << '\n';
+         }
+         else
+         {
+-            string64 header_name;
+-            if (1 == sscanf(strstr(params, "-header ") + 8, "%[^ ] ", header_name))
+-            {
+-                C.SetPackHeaderName(header_name);
+-                C.ProcessTargetFolder();
+-            }
+-            else
+-            {
+-                Log("Couldn't process -header key, aborting...");
+-            }
++            ++failed;
++            std::cerr << "[ERROR] " << relative << '\n';
+         }
+     }
+ 
++    FS.file_list_close(files);
++
++    std::cout << "\nExtraction finished.\n";
++    std::cout << "Extracted: " << extracted << '\n';
++    std::cout << "Failed: " << failed << '\n';
++    std::cout << "Output: " << output << '\n';
++
++    return failed ? 2 : 0;
++}
++
++int __cdecl main(int argc, char* argv[])
++{
++    cpcstr params = GetCommandLine();
++
++    xrDebug::Initialize(params);
++    Core.Initialize("xrCompress", nullptr, false);
++
++    if (argc >= 5 && 0 == strcmp(argv[1], "-unpack"))
++    {
++        int result = 1;
++
++        try
++        {
++            result = UnpackArchive(argv[2], argv[3], argv[4]);
++        }
++        catch (const std::exception& e)
++        {
++            std::cerr << "Exception: " << e.what() << '\n';
++            result = 1;
++        }
++
++        Core._destroy();
++        return result;
++    }
++
++    if (strstr(params, "-diff"))
++    {
++        int result = ProcessDifference();
++        Core._destroy();
++        return result;
++    }
++
++    std::cout << "xrCompress / xrUnpacker\n";
++    std::cout << "Unpack usage:\n";
++    std::cout << "xrCompress -unpack <archive.db> <game_root> <output>\n";
++
+     Core._destroy();
+     return 0;
+ }
+diff --git a/src/utils/xrCompress/xrCompress.cpp b/src/utils/xrCompress/xrCompress.cpp
+index cf2cc38cdf2ffcf9c1741cfaa9b2bcbb61d8a49d..cbac139ca970dc75a07d406c676157e891b89be6 100644
+--- a/src/utils/xrCompress/xrCompress.cpp
++++ b/src/utils/xrCompress/xrCompress.cpp
+@@ -206,24 +206,24 @@ void xrCompressor::CompressOne(LPCSTR path)
+             if (0 != c_size_real)
+             {
+                 const u32 c_size_max = rtc_csize(src->length());
++                CHECK_OR_EXIT(c_size_max != 0, "LZO input is too large");
+                 u8* c_data = xr_alloc<u8>(c_size_max);
+ 
+                 t_compress.Begin();
+ 
+                 c_size_compressed = c_size_max;
+ 
+-                lzo_uint lzo_size_temp{};
+                 if (bFast)
+-                {
+-                    R_ASSERT(LZO_E_OK ==
+-                        lzo1x_1_compress((u8*)src->pointer(), c_size_real, c_data, &lzo_size_temp, c_heap));
+-                }
++                    c_size_compressed = static_cast<u32>(
++                        rtc_compress(c_data, c_size_max, src->pointer(), c_size_real));
+                 else
+                 {
+-                    R_ASSERT(LZO_E_OK ==
+-                        lzo1x_999_compress((u8*)src->pointer(), c_size_real, c_data, &lzo_size_temp, c_heap));
++                    c_size_compressed = c_size_max;
++                    const int result = lzo_compress_dict(src->pointer(), c_size_real, c_data,
++                        c_size_compressed, nullptr, nullptr, 0);
++                    CHECK_OR_EXIT(result == LZO_CODEC_OK, "LZO compression failed");
+                 }
+-                c_size_compressed = lzo_size_temp;
++                CHECK_OR_EXIT(c_size_compressed != 0, "LZO compression failed");
+ 
+                 t_compress.End();
+ 
+@@ -238,13 +238,13 @@ void xrCompressor::CompressOne(LPCSTR path)
+                 }
+                 else
+                 {
+-                    // Compressed OK - optimize
++                    // Verify compressed data before writing the archive.
+                     if (!bFast)
+                     {
+                         u8* c_out = xr_alloc<u8>(c_size_real);
+-                        lzo_size_temp = c_size_real;
+-                        R_ASSERT(LZO_E_OK == lzo1x_optimize(c_data, c_size_compressed, c_out, &lzo_size_temp, nullptr));
+-                        R_ASSERT(lzo_size_temp == c_size_real);
++                        const size_t decoded_size = rtc_decompress(c_out, c_size_real, c_data, c_size_compressed);
++                        R_ASSERT(decoded_size == c_size_real);
++                        R_ASSERT(memcmp(c_out, src->pointer(), c_size_real) == 0);
+                         xr_free(c_out);
+                     } // bFast
+                     fs_pack_writer->w(c_data, c_size_compressed);
+@@ -402,9 +402,6 @@ void xrCompressor::PerformWork()
+         CLocatorAPI::archive_file_header{ fs_desc, it, 0, 0, 0, 0 };
+     }
+ 
+-    if (!bStoreFiles)
+-        c_heap = xr_alloc<u8>(LZO1X_999_MEM_COMPRESS);
+-
+     for (size_t it = 0; it < files_list->size(); it++)
+     {
+         xr_sprintf(caption, "Compress files: %d/%d - %d%%", it, files_list->size(), (it * 100) / files_list->size());
+@@ -420,8 +417,6 @@ void xrCompressor::PerformWork()
+     }
+     ClosePack();
+ 
+-    if (!bStoreFiles)
+-        xr_free(c_heap);
+ }
+ 
+ void xrCompressor::ProcessTargetFolder()
+diff --git a/src/utils/xrCompress/xrCompress.h b/src/utils/xrCompress/xrCompress.h
+index eeb28f1c5423b8d465f447c7fc369741e9976746..b39ee9caa9877e60b1a3971453b52d36677484f6 100644
+--- a/src/utils/xrCompress/xrCompress.h
++++ b/src/utils/xrCompress/xrCompress.h
+@@ -48,7 +48,6 @@ class xrCompressor
+     u32 filesVFS{};
+     u32 filesALIAS{};
+     CStatTimer t_compress;
+-    u8* c_heap{};
+     u32 dwTimeStart{};
+ 
+     size_t XRP_TARGET_SIZE{ XRP_MAX_SIZE }; // bytes (640Mb)
+diff --git a/src/utils/xrCompress/xrCompress.vcxproj b/src/utils/xrCompress/xrCompress.vcxproj
+index de71bb4205dd0571ce2c97485616201178dd6aa6..caaed5f8e0ff1218f67f4feeda65d5ad60da474c 100644
+--- a/src/utils/xrCompress/xrCompress.vcxproj
++++ b/src/utils/xrCompress/xrCompress.vcxproj
+@@ -33,7 +33,6 @@
+     </ClCompile>
+     <Link>
+       <SubSystem>Console</SubSystem>
+-      <AdditionalDependencies>lzo.lib;%(AdditionalDependencies)</AdditionalDependencies>
+     </Link>
+   </ItemDefinitionGroup>
+   <ItemGroup>
+diff --git a/src/utils/xrUnpacker/CMakeLists.txt b/src/utils/xrUnpacker/CMakeLists.txt
+new file mode 100644
+--- /dev/null
++++ b/src/utils/xrUnpacker/CMakeLists.txt
+@@ -0,0 +1,7 @@
++add_executable(xrUnpacker main.cpp)
++
++target_include_directories(xrUnpacker PRIVATE
++    "${XRAY_SOURCE_DIR}/src"
++)
++
++target_link_libraries(xrUnpacker PRIVATE xrCore)
+diff --git a/src/utils/xrUnpacker/main.cpp b/src/utils/xrUnpacker/main.cpp
+new file mode 100644
+--- /dev/null
++++ b/src/utils/xrUnpacker/main.cpp
+@@ -0,0 +1,293 @@
++#include "Common/Common.hpp"
++#include "xrCore/xrCore.h"
++#include "xrCore/LocatorAPI.h"
++
++#include <filesystem>
++#include <fstream>
++#include <iostream>
++#include <string>
++#include <algorithm>
++
++namespace fs = std::filesystem;
++
++static std::string Normalize(std::string value)
++{
++    std::replace(value.begin(), value.end(), '\\', '/');
++
++    while (!value.empty() && value.front() == '/')
++        value.erase(value.begin());
++
++    return value;
++}
++
++static bool IsSafePath(const fs::path& path)
++{
++    if (path.is_absolute() || path.has_root_name())
++        return false;
++
++    for (const auto& part : path)
++        if (part == "..")
++            return false;
++
++    return true;
++}
++
++static int UnpackArchive(
++    const fs::path& archivePath,
++    const fs::path& outputPath)
++{
++    if (!fs::is_regular_file(archivePath))
++    {
++        std::cerr << "Archive not found: " << archivePath << '\n';
++        return 1;
++    }
++
++    fs::create_directories(outputPath);
++
++    // Isolated directory: contains only the selected archive.
++    const fs::path stage = outputPath / ".xr_unpacker_vfs";
++
++    std::error_code ec;
++    fs::remove_all(stage, ec);
++    fs::create_directories(stage);
++
++    const fs::path archiveLink = stage / "selected.db";
++
++    fs::create_symlink(
++        fs::absolute(archivePath),
++        archiveLink,
++        ec
++    );
++
++    if (ec)
++    {
++        std::cerr << "Cannot create archive symlink: "
++                  << ec.message() << '\n';
++        return 1;
++    }
++
++    // Initialize VFS.
++    FS._initialize(CLocatorAPI::flTargetFolderOnly, stage.c_str());
++
++    // Recursive scan finds selected.db and processes it internally.
++    FS.append_path("$fs_root$", stage.c_str(), nullptr, true);
++
++    if (FS.m_archives.empty())
++    {
++        std::cerr << "OpenXRay did not register the archive.\n";
++        return 1;
++    }
++
++    auto& archive = FS.m_archives.back();
++
++    // The archive was initially loaded before $fs_root$ was registered.
++    // Register its entries again using the now-resolved VFS root.
++    if (archive.hSrcFile < 0)
++        archive.hSrcFile = 0;
++
++    string_path archiveEntryPoint;
++    FS.update_path(archiveEntryPoint, "$fs_root$", "gamedata\\");
++    FS.LoadArchive(archive, archiveEntryPoint);
++
++    // Diagnostic: inspect archive header and registered VFS paths.
++    std::cout << "\n===== ARCHIVE DIAGNOSTICS =====\n";
++
++    if (archive.header)
++    {
++        std::cout << "entry_point: "
++                  << archive.header->r_string("header", "entry_point")
++                  << '\n';
++
++        std::cout << "auto_load: "
++                  << archive.header->r_bool("header", "auto_load")
++                  << '\n';
++    }
++    else
++    {
++        std::cout << "Archive header: absent\n";
++    }
++
++    string_path resolved;
++    FS.update_path(resolved, "$fs_root$", "gamedata\\");
++
++    std::cout << "VFS root: ";
++    FS_Path* rootPath = FS.get_path("$fs_root$");
++    std::cout << rootPath->m_Path << '\n';
++
++    std::cout << "Expected gamedata path: "
++              << resolved << '\n';
++
++    auto* rootFiles = FS.file_list_open(
++        "$fs_root$",
++        FS_ListFiles | FS_ListFolders
++    );
++
++    std::cout << "Root listing: "
++              << (rootFiles ? rootFiles->size() : 0)
++              << " entries\n";
++
++    if (rootFiles)
++    {
++        for (const auto* item : *rootFiles)
++            std::cout << "  " << item << '\n';
++
++        FS.file_list_close(rootFiles);
++    }
++
++    auto* gameFiles = FS.file_list_open(
++        resolved,
++        FS_ListFiles | FS_ListFolders
++    );
++
++    std::cout << "Gamedata listing: "
++              << (gameFiles ? gameFiles->size() : 0)
++              << " entries\n";
++
++    if (gameFiles)
++    {
++        for (const auto* item : *gameFiles)
++            std::cout << "  " << item << '\n';
++
++        FS.file_list_close(gameFiles);
++    }
++
++    std::cout << "===== END DIAGNOSTICS =====\n\n";
++    // List files relative to gamedata/.
++    auto* files = FS.file_list_open(
++        "$fs_root$",
++        "gamedata\\",
++        FS_ListFiles
++    );
++
++    if (!files)
++    {
++        std::cerr << "Cannot list gamedata files in archive.\n";
++        return 1;
++    }
++
++    size_t extracted = 0;
++    size_t failed = 0;
++
++    for (const auto* item : *files)
++    {
++        // Keep the original engine path for VFS operations.
++        const std::string relativeVfs(item);
++
++        // Convert separators only for native filesystem output.
++        const std::string relative = Normalize(relativeVfs);
++
++        // Only gamedata/config/.
++        if (relativeVfs.rfind("configs\\", 0) != 0)
++            continue;
++
++        const fs::path relativePath(relative);
++
++        if (!IsSafePath(relativePath))
++        {
++            std::cerr << "[SKIP] Unsafe path: " << relative << '\n';
++            ++failed;
++            continue;
++        }
++
++        const std::string virtualPath = "gamedata\\" + relativeVfs;
++
++        IReader* reader = FS.r_open(
++            "$fs_root$",
++            virtualPath.c_str()
++        );
++
++        if (!reader)
++        {
++            std::cerr << "[ERROR] Cannot read: " << relative << '\n';
++            ++failed;
++            continue;
++        }
++
++        const fs::path destination =
++            outputPath / "gamedata" / relativePath;
++
++        fs::create_directories(destination.parent_path(), ec);
++
++        if (ec)
++        {
++            std::cerr << "[ERROR] Cannot create output directory: "
++                      << ec.message() << '\n';
++            FS.r_close(reader);
++            ++failed;
++            ec.clear();
++            continue;
++        }
++
++        std::ofstream output(destination, std::ios::binary);
++
++        if (!output)
++        {
++            std::cerr << "[ERROR] Cannot write: " << destination << '\n';
++            FS.r_close(reader);
++            ++failed;
++            continue;
++        }
++
++        output.write(
++            static_cast<const char*>(reader->pointer()),
++            static_cast<std::streamsize>(reader->length())
++        );
++
++        const bool success = output.good();
++
++        output.close();
++        FS.r_close(reader);
++
++        if (success)
++        {
++            ++extracted;
++            std::cout << "[OK] " << relative << '\n';
++        }
++        else
++        {
++            ++failed;
++            std::cerr << "[ERROR] Write failed: " << relative << '\n';
++        }
++    }
++
++    FS.file_list_close(files);
++
++    std::cout << "\n===== EXTRACTION RESULT =====\n";
++    std::cout << "Archive:   " << archivePath << '\n';
++    std::cout << "Extracted: " << extracted << '\n';
++    std::cout << "Failed:    " << failed << '\n';
++    std::cout << "Output:    " << outputPath << '\n';
++
++    return failed == 0 ? 0 : 2;
++}
++
++int main(int argc, char* argv[])
++{
++    if (argc != 3)
++    {
++        std::cout
++            << "Usage: xrUnpacker <archive.db> <output>\n";
++        return 1;
++    }
++
++    xrDebug::Initialize(nullptr);
++    Core.Initialize("xrUnpacker", nullptr, false);
++
++    int result = 1;
++
++    try
++    {
++        result = UnpackArchive(
++            fs::absolute(argv[1]),
++            fs::absolute(argv[2])
++        );
++    }
++    catch (const std::exception& e)
++    {
++        std::cerr << "Exception: " << e.what() << '\n';
++        result = 1;
++    }
++
++    Core._destroy();
++    return result;
++}
+diff --git a/src/xrCDB/CMakeLists.txt b/src/xrCDB/CMakeLists.txt
+index 66a03fdb20b39b5aa30a87ef48d431ed586f3e83..01b804628312e7be5497a3f10c199b6807e27f02 100644
+--- a/src/xrCDB/CMakeLists.txt
++++ b/src/xrCDB/CMakeLists.txt
+@@ -65,6 +65,23 @@ target_precompile_headers(xrCDB
+     stdafx.h
+ )
+ 
++if (XRAY_BUILD_SPATIAL_TESTS)
++    add_executable(spatial_ray_test tests/spatial_ray_test.cpp)
++    target_include_directories(spatial_ray_test PRIVATE
++        "${XRAY_SOURCE_DIR}/src"
++        "${XRAY_SOURCE_DIR}/src/xrCDB"
++        "${XRAY_SOURCE_DIR}/Externals"
++        "${XRAY_SOURCE_DIR}/Externals/imgui"
++    )
++    target_link_libraries(spatial_ray_test PRIVATE xrCDB xrCore xrAPI)
++    add_test(NAME spatial_ray COMMAND spatial_ray_test)
++    if (APPLE AND XRAY_MACOS_PORTABLE)
++        set_tests_properties(spatial_ray PROPERTIES ENVIRONMENT
++            "DYLD_LIBRARY_PATH=$<TARGET_FILE_DIR:xrCDB>:$<TARGET_FILE_DIR:SDL2::SDL2>:$<TARGET_FILE_DIR:SDL3::SDL3>:$<TARGET_FILE_DIR:JPEG::JPEG>"
++        )
++    endif()
++endif()
++
+ if (BUILD_SHARED_LIBS)
+     install(TARGETS xrCDB LIBRARY
+         DESTINATION "${CMAKE_INSTALL_LIBDIR}"
+diff --git a/src/xrCDB/ISpatial_q_ray.cpp b/src/xrCDB/ISpatial_q_ray.cpp
+index 9046c53399a371530c3f42daacc1a74c9a351fb3..d350ed1332a769eafdafd7cdc4d1cf04366b4341 100644
+--- a/src/xrCDB/ISpatial_q_ray.cpp
++++ b/src/xrCDB/ISpatial_q_ray.cpp
+@@ -3,6 +3,7 @@
+ #include "xrCore/_fbox.h"
+ #include "xrCore/Threading/Lock.hpp"
+ #include "xrCore/Threading/ScopeLock.hpp"
++#include <cstring>
+ 
+ #if defined(XR_ARCHITECTURE_X86) || defined(XR_ARCHITECTURE_X64) || defined(XR_ARCHITECTURE_E2K) || defined(XR_ARCHITECTURE_PPC64)
+ #include <xmmintrin.h>
+@@ -36,7 +37,12 @@ struct alignas(16) ray_t
+     vec_t fwd_dir;
+ };
+ 
+-ICF u32& uf(float& x) { return (u32&)x; }
++ICF u32 uf(float const& x)
++{
++    u32 bits;
++    std::memcpy(&bits, &x, sizeof(bits));
++    return bits;
++}
+ ICF bool isect_fpu(const Fvector& min, const Fvector& max, const ray_t& ray, Fvector& coord)
+ {
+     Fvector MaxT;
+diff --git a/src/xrCDB/tests/spatial_ray_test.cpp b/src/xrCDB/tests/spatial_ray_test.cpp
+new file mode 100644
+--- /dev/null
++++ b/src/xrCDB/tests/spatial_ray_test.cpp
+@@ -0,0 +1,52 @@
++#include "stdafx.h"
++#include "ISpatial.h"
++#include "xrCore/_fbox.h"
++#include <cstdio>
++
++int main()
++{
++    ISpatial_DB db("ray test");
++    Fbox bounds;
++    bounds.set(-1000.f, -1000.f, -1000.f, 1000.f, 1000.f, 1000.f);
++    db.initialize(bounds);
++    SpatialBase object(db);
++    object.GetSpatialData().type = STYPE_COLLIDEABLE;
++    object.GetSpatialData().sphere.P.set(153.6316f, 0.9458f, 222.4812f);
++    object.GetSpatialData().sphere.R = 1.609f;
++    object.spatial_register();
++
++    CPU::HasSSE = false;
++    int failures = 0;
++    const auto test = [&](const char* name, u32 options, u32 mask, Fvector start,
++                          Fvector direction, float range, bool expected)
++    {
++        direction.normalize();
++        xr_vector<ISpatial*> results;
++        db.q_ray(results, options, mask, start, direction, range);
++        const bool found = std::find(results.begin(), results.end(), &object) != results.end();
++        if (found != expected)
++        {
++            std::printf("FAIL %s: got %d expected %d\n", name, int(found), int(expected));
++            ++failures;
++        }
++    };
++
++    const Fvector start = {147.9871f, 2.0548f, 258.7372f};
++    const Fvector direction = {0.151789f, -0.025236f, -0.988091f};
++    const Fvector center = object.GetSpatialData().sphere.P;
++    test("reported shot", 0, STYPE_COLLIDEABLE, start, direction, 53.7758f, true);
++    test("long ray", 0, STYPE_COLLIDEABLE, start, direction, 250.f, true);
++    test("first", ISpatial_DB::O_ONLYFIRST, STYPE_COLLIDEABLE, start, direction, 53.7758f, true);
++    test("nearest", ISpatial_DB::O_ONLYNEAREST, STYPE_COLLIDEABLE, start, direction, 53.7758f, true);
++    test("first nearest", ISpatial_DB::O_ONLYFIRST | ISpatial_DB::O_ONLYNEAREST,
++         STYPE_COLLIDEABLE, start, direction, 53.7758f, true);
++    test("too short", 0, STYPE_COLLIDEABLE, start, direction, 30.f, false);
++    test("away", 0, STYPE_COLLIDEABLE, start, {-direction.x, -direction.y, -direction.z}, 100.f, false);
++    test("axis hit", 0, STYPE_COLLIDEABLE, {center.x, center.y, center.z + 40.f},
++         {0.f, 0.f, -1.f}, 100.f, true);
++    test("axis miss", 0, STYPE_COLLIDEABLE, {center.x + 5.f, center.y, center.z + 40.f},
++         {0.f, 0.f, -1.f}, 100.f, false);
++    test("inside sphere", 0, STYPE_COLLIDEABLE, center, {1.f, 0.f, 0.f}, 100.f, true);
++    test("mask", 0, STYPE_LIGHTSOURCE, start, direction, 53.7758f, false);
++    return failures ? 1 : 0;
++}
+diff --git a/src/xrCDB/xrCDB_ray.cpp b/src/xrCDB/xrCDB_ray.cpp
+index 09c7e92b624ee50b02cbd3df4f385daccb7a5641..2ae84f8272f5e4f3e81763f7aab3e8ee47cbc8ad 100644
+--- a/src/xrCDB/xrCDB_ray.cpp
++++ b/src/xrCDB/xrCDB_ray.cpp
+@@ -3,6 +3,7 @@
+ 
+ #include "xrCore/_fbox.h"
+ #include "xrCDB.h"
++#include <cstring>
+ 
+ #if defined(XR_ARCHITECTURE_X86) || defined(XR_ARCHITECTURE_X64) || defined(XR_ARCHITECTURE_E2K) || defined(XR_ARCHITECTURE_PPC64)
+ #include <xmmintrin.h>
+@@ -37,7 +38,12 @@ struct alignas(16) ray_t
+     vec_t fwd_dir;
+ };
+ 
+-ICF u32& uf(float& x) { return (u32&)x; }
++ICF u32 uf(float const& x)
++{
++    u32 bits;
++    std::memcpy(&bits, &x, sizeof(bits));
++    return bits;
++}
+ ICF bool isect_fpu(const Fvector& min, const Fvector& max, const ray_t& ray, Fvector& coord)
+ {
+     Fvector MaxT;
+diff --git a/src/xrScriptEngine/script_engine.cpp b/src/xrScriptEngine/script_engine.cpp
+index 3e64568e06a15043a803dd16617b02db42bfaefa..fbe808171e434d6613fe24dbdba14614429830d7 100644
+--- a/src/xrScriptEngine/script_engine.cpp
++++ b/src/xrScriptEngine/script_engine.cpp
+@@ -52,6 +52,15 @@ this." SCRIPT_GLOBAL_NAMESPACE " = " SCRIPT_GLOBAL_NAMESPACE " \
+ %s this %s \
+ setfenv(1, this) ";
+ 
++static const char* file_header_shader = "local function script_name() \
++return \"%s\" \
++end \
++local this = {} \
++this." SCRIPT_GLOBAL_NAMESPACE " = " SCRIPT_GLOBAL_NAMESPACE " \
++%s this %s \
++setmetatable(this, {__index = " SCRIPT_GLOBAL_NAMESPACE ".__xr_shader_namespace_index}) \
++setfenv(1, this) ";
++
+ static const char* file_header = nullptr;
+ 
+ static void* lua_alloc(void* ud, void* ptr, size_t osize, size_t nsize)
+@@ -312,12 +321,18 @@ bool CScriptEngine::parse_namespace(pcstr caNamespaceName, pstr b, size_t b_size
+ 
+ bool CScriptEngine::load_buffer(
+ lua_State* L, LPCSTR caBuffer, size_t tSize, LPCSTR caScriptName, LPCSTR caNameSpaceName)
++{
++    return load_buffer(L, caBuffer, tSize, caScriptName, caNameSpaceName, false);
++}
++
++bool CScriptEngine::load_buffer(
++lua_State* L, LPCSTR caBuffer, size_t tSize, LPCSTR caScriptName, LPCSTR caNameSpaceName, bool shaderNamespace)
+ {
+     int l_iErrorCode;
+     if (caNameSpaceName && xr_strcmp(GlobalNamespace, caNameSpaceName))
+     {
+         string512 insert, a, b;
+-        LPCSTR header = file_header;
++        LPCSTR header = shaderNamespace && file_header == file_header_new ? file_header_shader : file_header;
+         if (!parse_namespace(caNameSpaceName, a, sizeof(a), b, sizeof(b)))
+             return false;
+         xr_sprintf(insert, header, caNameSpaceName, a, b);
+@@ -344,6 +359,11 @@ lua_State* L, LPCSTR caBuffer, size_t tSize, LPCSTR caScriptName, LPCSTR caNameS
+ }
+ 
+ bool CScriptEngine::do_file(LPCSTR caScriptName, LPCSTR caNameSpaceName)
++{
++    return do_file(caScriptName, caNameSpaceName, false);
++}
++
++bool CScriptEngine::do_file(LPCSTR caScriptName, LPCSTR caNameSpaceName, bool shaderNamespace)
+ {
+     int start = lua_gettop(lua());
+     string_path l_caLuaFileName;
+@@ -355,7 +375,7 @@ bool CScriptEngine::do_file(LPCSTR caScriptName, LPCSTR caNameSpaceName)
+     }
+     strconcat(sizeof(l_caLuaFileName), l_caLuaFileName, "@", caScriptName);
+     if (!load_buffer(lua(), static_cast<LPCSTR>(l_tpFileReader->pointer()), l_tpFileReader->length(),
+-        l_caLuaFileName, caNameSpaceName))
++        l_caLuaFileName, caNameSpaceName, shaderNamespace))
+     {
+         // VERIFY(lua_gettop(lua())>=4);
+         // lua_pop(lua(), 4);
+@@ -394,9 +414,14 @@ bool CScriptEngine::do_file(LPCSTR caScriptName, LPCSTR caNameSpaceName)
+ }
+ 
+ bool CScriptEngine::load_file_into_namespace(LPCSTR caScriptName, LPCSTR caNamespaceName)
++{
++    return load_file_into_namespace(caScriptName, caNamespaceName, false);
++}
++
++bool CScriptEngine::load_file_into_namespace(LPCSTR caScriptName, LPCSTR caNamespaceName, bool shaderNamespace)
+ {
+     int start = lua_gettop(lua());
+-    if (!do_file(caScriptName, caNamespaceName))
++    if (!do_file(caScriptName, caNamespaceName, shaderNamespace))
+     {
+         lua_settop(lua(), start);
+         return false;
+diff --git a/src/xrScriptEngine/script_engine.hpp b/src/xrScriptEngine/script_engine.hpp
+index c8e43d3aad3efa7910837b879a8077b96ff4af34..7916772cad909225e748aac5cf699c9ab2a39a94 100644
+--- a/src/xrScriptEngine/script_engine.hpp
++++ b/src/xrScriptEngine/script_engine.hpp
+@@ -96,6 +96,7 @@ private:
+ protected:
+     bool parse_namespace(pcstr caNamespaceName, pstr b, size_t b_size, pstr c, size_t c_size);
+     bool do_file(LPCSTR caScriptName, LPCSTR caNameSpaceName);
++    bool do_file(LPCSTR caScriptName, LPCSTR caNameSpaceName, bool shaderNamespace);
+     void reinit();
+ 
+     static constexpr std::pair<cpcstr, cpcstr> get_message_headers(LuaMessageType message)
+@@ -129,7 +130,10 @@ public:
+     CScriptThread* current_thread() const { return m_current_thread; }
+     bool load_buffer(
+         lua_State* L, LPCSTR caBuffer, size_t tSize, LPCSTR caScriptName, LPCSTR caNameSpaceName = nullptr);
++    bool load_buffer(
++        lua_State* L, LPCSTR caBuffer, size_t tSize, LPCSTR caScriptName, LPCSTR caNameSpaceName, bool shaderNamespace);
+     bool load_file_into_namespace(LPCSTR caScriptName, LPCSTR caNamespaceName);
++    bool load_file_into_namespace(LPCSTR caScriptName, LPCSTR caNamespaceName, bool shaderNamespace);
+     bool namespace_loaded(LPCSTR caName, bool remove_from_stack = true);
+     // check if object exists
+     bool object(LPCSTR caIdentifier, int type);
+diff --git a/tools/macos-release-launcher/CMakeLists.txt b/tools/macos-release-launcher/CMakeLists.txt
+new file mode 100644
+--- /dev/null
++++ b/tools/macos-release-launcher/CMakeLists.txt
+@@ -0,0 +1,147 @@
++cmake_minimum_required(VERSION 3.23)
++if(NOT DEFINED CMAKE_OSX_DEPLOYMENT_TARGET)
++    set(CMAKE_OSX_DEPLOYMENT_TARGET "14.0" CACHE STRING "Minimum macOS version")
++endif()
++project(OpenXRayCOPLauncher LANGUAGES C OBJC)
++
++if(NOT APPLE)
++    message(FATAL_ERROR "The OpenXRay COP launcher requires macOS.")
++endif()
++
++find_library(FOUNDATION_FRAMEWORK Foundation REQUIRED)
++find_library(APPKIT_FRAMEWORK AppKit REQUIRED)
++
++add_executable(openxray-cop-launcher MACOSX_BUNDLE main.m launcher.m)
++target_compile_options(openxray-cop-launcher PRIVATE -fobjc-arc -Wall -Wextra)
++target_link_libraries(openxray-cop-launcher PRIVATE "${FOUNDATION_FRAMEWORK}" "${APPKIT_FRAMEWORK}")
++set_target_properties(openxray-cop-launcher PROPERTIES
++    OUTPUT_NAME "OpenXRay COP"
++    MACOSX_BUNDLE_BUNDLE_NAME "OpenXRay COP"
++    MACOSX_BUNDLE_GUI_IDENTIFIER "org.openxray.cop.launcher"
++)
++add_custom_command(TARGET openxray-cop-launcher POST_BUILD
++    COMMAND "${CMAKE_COMMAND}" -E make_directory
++        "$<TARGET_BUNDLE_DIR:openxray-cop-launcher>/Contents/Resources/shaders/gl"
++    VERBATIM
++)
++
++set(OPENXRAY_RELEASE_ENGINE "" CACHE FILEPATH "Existing Release xr_3da executable to stage")
++if(OPENXRAY_RELEASE_ENGINE)
++    if(NOT EXISTS "${OPENXRAY_RELEASE_ENGINE}" OR IS_DIRECTORY "${OPENXRAY_RELEASE_ENGINE}")
++        message(FATAL_ERROR "OPENXRAY_RELEASE_ENGINE must name an existing Release executable.")
++    endif()
++    add_custom_target(stage-release-engine
++        COMMAND "${CMAKE_COMMAND}" -E copy_if_different
++            "${OPENXRAY_RELEASE_ENGINE}" "$<TARGET_BUNDLE_DIR:openxray-cop-launcher>/Contents/MacOS/xr_3da"
++        DEPENDS openxray-cop-launcher
++        VERBATIM
++    )
++endif()
++
++include(CTest)
++if(BUILD_TESTING)
++    add_executable(launcher-tests launcher_tests.m launcher.m)
++    target_compile_options(launcher-tests PRIVATE -fobjc-arc -Wall -Wextra)
++    target_link_libraries(launcher-tests PRIVATE "${FOUNDATION_FRAMEWORK}")
++    add_test(NAME launcher-tests
++        COMMAND launcher-tests "$<TARGET_BUNDLE_DIR:openxray-cop-launcher>" "${CMAKE_CURRENT_BINARY_DIR}")
++
++    set(OPENXRAY_PROFILE_TEST_LIB_DIR "" CACHE PATH "Directory containing the rebuilt Release engine libraries")
++    if(OPENXRAY_PROFILE_TEST_LIB_DIR)
++        enable_language(CXX)
++        find_package(SDL2 CONFIG REQUIRED)
++        get_filename_component(OPENXRAY_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../.." ABSOLUTE)
++        add_executable(profile-probe profile_probe.cpp)
++        target_compile_features(profile-probe PRIVATE cxx_std_17)
++        target_compile_definitions(profile-probe PRIVATE NDEBUG XRAY_EXCEPTIONS=1 XRAY_USE_LUAJIT=1
++            LUABIND_DYNAMIC_LINK LUABIND_NO_ERROR_CHECKING LUABIND_NO_EXCEPTIONS)
++        target_compile_options(profile-probe PRIVATE -Wno-unknown-pragmas -Wno-deprecated-declarations -Wno-switch)
++        target_include_directories(profile-probe PRIVATE
++            "${OPENXRAY_ROOT}/src" "${OPENXRAY_ROOT}/src/xrEngine" "${OPENXRAY_ROOT}/Externals"
++            "${OPENXRAY_ROOT}/Externals/tracy/public" "${OPENXRAY_ROOT}/Externals/imgui"
++            "${OPENXRAY_ROOT}/Externals/OpenAutomate/inc" "${OPENXRAY_ROOT}/Externals/luabind"
++            "${OPENXRAY_ROOT}/Externals/LuaJIT/src")
++        target_link_libraries(profile-probe PRIVATE
++            "${OPENXRAY_PROFILE_TEST_LIB_DIR}/xrEngine.dylib"
++            "${OPENXRAY_PROFILE_TEST_LIB_DIR}/xrCore.dylib"
++            "${OPENXRAY_PROFILE_TEST_LIB_DIR}/xrScriptEngine.dylib" SDL2::SDL2)
++        set_target_properties(profile-probe PROPERTIES BUILD_RPATH "${OPENXRAY_PROFILE_TEST_LIB_DIR}")
++
++        add_executable(profile-tests profile_tests.m)
++        target_compile_options(profile-tests PRIVATE -fobjc-arc -Wall -Wextra)
++        target_link_libraries(profile-tests PRIVATE "${FOUNDATION_FRAMEWORK}")
++        add_test(NAME profile-tests
++            COMMAND profile-tests "$<TARGET_FILE:profile-probe>" "${CMAKE_CURRENT_BINARY_DIR}")
++
++        option(OPENXRAY_SHADER_TESTS "Build OpenGL shader resource integration tests" OFF)
++        if(OPENXRAY_SHADER_TESTS)
++            if(NOT EXISTS "${OPENXRAY_PROFILE_TEST_LIB_DIR}/xrRender_GL.dylib")
++                message(FATAL_ERROR "OPENXRAY_SHADER_TESTS requires a rebuilt xrRender_GL.dylib.")
++            endif()
++            add_executable(shader-probe shader_probe.cpp
++                "${OPENXRAY_ROOT}/src/Layers/xrRenderPC_GL/ReleaseShaderFiles.cpp")
++            target_compile_features(shader-probe PRIVATE cxx_std_17)
++            target_compile_definitions(shader-probe PRIVATE NDEBUG XRAY_EXCEPTIONS=1 XRAY_USE_LUAJIT=1)
++            target_compile_options(shader-probe PRIVATE -Wno-unknown-pragmas -Wno-deprecated-declarations -Wno-switch)
++            target_include_directories(shader-probe PRIVATE
++                "${OPENXRAY_ROOT}/src" "${OPENXRAY_ROOT}/Externals"
++                "${OPENXRAY_ROOT}/Externals/tracy/public")
++            target_link_libraries(shader-probe PRIVATE "${OPENXRAY_PROFILE_TEST_LIB_DIR}/xrCore.dylib" SDL2::SDL2)
++            set_target_properties(shader-probe PROPERTIES BUILD_RPATH "${OPENXRAY_PROFILE_TEST_LIB_DIR}")
++
++            add_executable(shader-source-probe shader_source_probe.cpp)
++            target_compile_features(shader-source-probe PRIVATE cxx_std_17)
++            target_compile_definitions(shader-source-probe PRIVATE NDEBUG XRAY_EXCEPTIONS=1 XRAY_USE_LUAJIT=1
++                LUABIND_DYNAMIC_LINK LUABIND_NO_ERROR_CHECKING LUABIND_NO_EXCEPTIONS
++                USE_OGL RENDER_NAMESPACE=render_gl PURE_DYNAMIC_CAST)
++            target_compile_options(shader-source-probe PRIVATE -Wno-unknown-pragmas -Wno-deprecated-declarations -Wno-switch)
++            target_include_directories(shader-source-probe PRIVATE
++                "${OPENXRAY_ROOT}/src" "${OPENXRAY_ROOT}/src/Layers/xrRenderPC_GL"
++                "${OPENXRAY_ROOT}/src/Layers/xrRender" "${OPENXRAY_ROOT}/src/Layers/xrRender_R2"
++                "${OPENXRAY_ROOT}/src/Include/xrRender" "${OPENXRAY_ROOT}/sdk/include"
++                "${OPENXRAY_ROOT}/sdk/include/DirectXMesh" "${OPENXRAY_ROOT}/Externals"
++                "${OPENXRAY_ROOT}/Externals/tracy/public" "${OPENXRAY_ROOT}/Externals/imgui"
++                "${OPENXRAY_ROOT}/Externals/OpenAutomate/inc" "${OPENXRAY_ROOT}/Externals/luabind"
++                "${OPENXRAY_ROOT}/Externals/LuaJIT/src")
++            target_link_libraries(shader-source-probe PRIVATE
++                "${OPENXRAY_PROFILE_TEST_LIB_DIR}/xrRender_GL.dylib"
++                "${OPENXRAY_PROFILE_TEST_LIB_DIR}/xrEngine.dylib"
++                "${OPENXRAY_PROFILE_TEST_LIB_DIR}/xrCore.dylib"
++                "${OPENXRAY_PROFILE_TEST_LIB_DIR}/xrScriptEngine.dylib" SDL2::SDL2)
++            set_target_properties(shader-source-probe PROPERTIES BUILD_RPATH "${OPENXRAY_PROFILE_TEST_LIB_DIR}")
++
++            add_executable(shader-tests shader_tests.m)
++            target_compile_options(shader-tests PRIVATE -fobjc-arc -Wall -Wextra)
++            target_link_libraries(shader-tests PRIVATE "${FOUNDATION_FRAMEWORK}")
++
++            add_executable(shader-lua-probe shader_lua_probe.cpp
++                "${OPENXRAY_ROOT}/src/Layers/xrRenderPC_GL/ReleaseShaderFiles.cpp"
++                "${OPENXRAY_ROOT}/src/Layers/xrRenderPC_GL/ReleaseShaderLua.cpp")
++            target_compile_features(shader-lua-probe PRIVATE cxx_std_17)
++            target_compile_definitions(shader-lua-probe PRIVATE NDEBUG XRAY_EXCEPTIONS=1 XRAY_USE_LUAJIT=1
++                LUABIND_DYNAMIC_LINK LUABIND_NO_ERROR_CHECKING LUABIND_NO_EXCEPTIONS
++                USE_OGL RENDER_NAMESPACE=render_gl PURE_DYNAMIC_CAST)
++            target_compile_options(shader-lua-probe PRIVATE -Wno-unknown-pragmas -Wno-deprecated-declarations -Wno-switch)
++            target_include_directories(shader-lua-probe PRIVATE
++                "${OPENXRAY_ROOT}/src" "${OPENXRAY_ROOT}/src/Layers/xrRenderPC_GL"
++                "${OPENXRAY_ROOT}/src/Layers/xrRender" "${OPENXRAY_ROOT}/src/Layers/xrRender_R2"
++                "${OPENXRAY_ROOT}/src/Include/xrRender" "${OPENXRAY_ROOT}/sdk/include"
++                "${OPENXRAY_ROOT}/sdk/include/DirectXMesh" "${OPENXRAY_ROOT}/Externals"
++                "${OPENXRAY_ROOT}/Externals/tracy/public" "${OPENXRAY_ROOT}/Externals/imgui"
++                "${OPENXRAY_ROOT}/Externals/OpenAutomate/inc" "${OPENXRAY_ROOT}/Externals/luabind"
++                "${OPENXRAY_ROOT}/Externals/LuaJIT/src")
++            target_link_libraries(shader-lua-probe PRIVATE
++                "${OPENXRAY_PROFILE_TEST_LIB_DIR}/xrRender_GL.dylib"
++                "${OPENXRAY_PROFILE_TEST_LIB_DIR}/xrEngine.dylib"
++                "${OPENXRAY_PROFILE_TEST_LIB_DIR}/xrCore.dylib"
++                "${OPENXRAY_PROFILE_TEST_LIB_DIR}/xrScriptEngine.dylib"
++                "${OPENXRAY_PROFILE_TEST_LIB_DIR}/xrLuaJIT.dylib"
++                "${OPENXRAY_PROFILE_TEST_LIB_DIR}/xrLuabind.dylib" SDL2::SDL2)
++            set_target_properties(shader-lua-probe PROPERTIES BUILD_RPATH "${OPENXRAY_PROFILE_TEST_LIB_DIR}")
++
++            add_test(NAME shader-tests
++                COMMAND shader-tests "$<TARGET_FILE:shader-probe>" "${CMAKE_CURRENT_BINARY_DIR}"
++                    "$<TARGET_FILE:shader-source-probe>" "$<TARGET_FILE:shader-lua-probe>" "${OPENXRAY_ROOT}/res")
++        endif()
++    endif()
++endif()
+diff --git a/tools/macos-release-launcher/README.md b/tools/macos-release-launcher/README.md
+new file mode 100644
+--- /dev/null
++++ b/tools/macos-release-launcher/README.md
+@@ -0,0 +1,89 @@
++# macOS COP launcher prototype
++
++Build the launcher separately from the engine and existing build directories:
++
++```sh
++cmake -S tools/macos-release-launcher -B <separate-build-dir> \
++  -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES=arm64
++cmake --build <separate-build-dir>
++ctest --test-dir <separate-build-dir> --output-on-failure
++```
++
++The standalone build defaults to macOS 14.0, matching the existing local
++Release build; this is not yet a compatibility certification.
++
++The resulting `OpenXRay COP.app` contains only the launcher by default. To stage
++an existing Release executable into a separate build, configure with
++`-DOPENXRAY_RELEASE_ENGINE=<path-to-release-xr_3da>` and then build the
++`stage-release-engine` target. This copies only the executable into
++`Contents/MacOS/xr_3da`; it does not package its libraries or make it portable.
++Do not use the protected Debug build or an existing installation as the build
++directory.
++
++The launcher expects the sibling `game/` and `UserData/` layout. It creates only
++`UserData/` and its `savedgames/`, `logs/`, and `screenshots/` directories.
++It enables `-isolated_user_profile`, which requires **both** `xrCore` and
++`xrEngine` rebuilt from this source. Older Release libraries ignore this flag
++and may read the game directory's `user.ltx`; do not launch with them.
++In macOS Release, input capture is disabled only by the standalone `-i`
++argument, not by `-isolated_user_profile` or text inside another argument.
++
++The launcher also enables `-release_shader_overlay`, which requires a rebuilt
++macOS Release `xrRender_GL`. OpenGL shaders and includes are selected per file
++from `game/gamedata/shaders/gl/` first, then from
++`OpenXRay COP.app/Contents/Resources/shaders/gl/`. Shader scripts (`.s`) are
++merged by filename with the same priority; nested includes use the same
++selection and the binary shader cache incorporates the selected source.
++Names are tried as written, then in lowercase within each layer, matching the
++engine locator's fallback. Script names are merged case-insensitively;
++case-conflicting scripts within one layer are rejected. Lua shader namespaces
++are resolved case-insensitively; conflicting namespace roots and collisions
++with existing Lua globals are rejected. Shader root directories
++must not be symbolic links, and links inside a root must resolve within it.
++The resolver checks the resolved path before opening it; concurrent changes to
++the directory tree during loading are not protected against.
++Archived shaders are not an overlay source in this mode. If neither location
++contains a requested shader, the engine's existing missing-shader handling
++applies. In this mode, a shader compilation failure is returned as a failed
++`HRESULT` on macOS. Outside this macOS Release mode, existing lookup is unchanged.
++
++The standalone build creates the application shader directory **empty**; this
++phase does not package its contents. The readiness check requires the
++application directory and the `skin.h` and `accum_sun_near.ps` files used
++unconditionally during renderer initialization; either layer can provide the
++files. This is not a completeness check. Supplying properly licensed application
++shader files is required before attempting a Release launch. The engine's
++existing external-file locator limits complete shader paths to 255 bytes.
++
++The historical `accum_volumetric_sun_normal .ps` spelling is accepted by the
++Release overlay after the correctly spelled name, within each layer.
++`details_lod.s` references `lod_atoc.ps` only when
++`dx10_msaa_alphatest_atoc()` is true. OpenGL sets `o.msaa` to false and hence
++leaves `o.msaa_alphatest` at zero in `xrRender_R2/r2.cpp`, so that branch is
++currently unreachable in this renderer. The restored `model_distort_inv.vs`
++uses the inverted fade from the historical R2/R3 shader; it is a source
++resource and is not packaged by this build.
++
++The engine loads `UserData/user.ltx` only. If it is absent, engine defaults are
++used and the normal shutdown save creates it. A profile that cannot be read,
++or is a symbolic link or hard link, is not overwritten. A crash before normal
++shutdown may leave a first-launch profile without `user.ltx`. Normal engine
++config saves are not atomic.
++
++Validation checks the observed COP installation layout: `fsgame.ltx`,
++`resources/configs.db`, `resources/resources.db0` through `resources.db4`,
++`levels/levels.db0` and `levels.db1`, `patches/xpatch_02.db`, and at least one
++nonempty localization archive. It does not verify archive contents, all
++multiplayer files, or compatibility with other game distributions.
++
++To include the profile integration tests, configure with
++`-DOPENXRAY_PROFILE_TEST_LIB_DIR=<rebuilt-release-library-dir>`. To add the
++shader tests, first build `xrRender_GL` in that separate engine build and also
++configure with `-DOPENXRAY_SHADER_TESTS=ON`. The tests use synthetic files and
++the rebuilt engine libraries, without launching a game or creating a graphics
++context.
++
++The standalone CMake targets do not package engine libraries or shaders and are
++not distributable. Locally assembled test bundles still require licensing and
++signing review before public distribution. Do not package personal profiles or
++game assets.
+diff --git a/tools/macos-release-launcher/launcher.h b/tools/macos-release-launcher/launcher.h
+new file mode 100644
+--- /dev/null
++++ b/tools/macos-release-launcher/launcher.h
+@@ -0,0 +1,9 @@
++#import <Foundation/Foundation.h>
++
++@interface OXRLaunchPaths : NSObject
++@property(nonatomic, copy) NSString* game;
++@property(nonatomic, copy) NSString* engine;
++@end
++
++OXRLaunchPaths* OXRPrepareLaunch(NSString* bundlePath, NSError** error);
++BOOL OXRExecuteEngine(OXRLaunchPaths* paths, NSError** error);
+diff --git a/tools/macos-release-launcher/launcher.m b/tools/macos-release-launcher/launcher.m
+new file mode 100644
+--- /dev/null
++++ b/tools/macos-release-launcher/launcher.m
+@@ -0,0 +1,165 @@
++#import "launcher.h"
++
++#include <errno.h>
++#include <sys/stat.h>
++#include <unistd.h>
++
++@implementation OXRLaunchPaths
++@end
++
++static BOOL fail(NSError** error, NSString* message)
++{
++    if (error)
++        *error = [NSError errorWithDomain:@"org.openxray.cop.launcher"
++                                     code:1
++                                 userInfo:@{NSLocalizedDescriptionKey: message}];
++    return NO;
++}
++
++static BOOL requireDirectory(NSString* path, NSError** error)
++{
++    struct stat status;
++    if (lstat(path.fileSystemRepresentation, &status) != 0 || !S_ISDIR(status.st_mode))
++        return fail(error, [NSString stringWithFormat:@"Required directory is missing or is not a directory:\n%@", path]);
++    return YES;
++}
++
++static BOOL requireFile(NSString* path, NSError** error)
++{
++    struct stat status;
++    if (stat(path.fileSystemRepresentation, &status) != 0 || !S_ISREG(status.st_mode) ||
++        status.st_size == 0 || access(path.fileSystemRepresentation, R_OK) != 0)
++    {
++        return fail(error, [NSString stringWithFormat:@"Required game file is missing, empty, or unreadable:\n%@", path]);
++    }
++    return YES;
++}
++
++static BOOL requireLocalizationArchive(NSString* game, NSError** error)
++{
++    NSString* directory = [game stringByAppendingPathComponent:@"localization"];
++    if (!requireDirectory(directory, error))
++        return NO;
++
++    NSError* listError = nil;
++    NSArray<NSString*>* files = [[NSFileManager defaultManager] contentsOfDirectoryAtPath:directory error:&listError];
++    if (!files)
++        return fail(error, [NSString stringWithFormat:@"Cannot read localization directory:\n%@\n%@", directory, listError.localizedDescription]);
++
++    for (NSString* file in files)
++    {
++        NSString* extension = file.pathExtension.lowercaseString;
++        if ([extension isEqualToString:@"db"] || [extension isEqualToString:@"xdb"])
++        {
++            if (requireFile([directory stringByAppendingPathComponent:file], nil))
++                return YES;
++        }
++    }
++    return fail(error, [NSString stringWithFormat:@"No readable localization archive was found in:\n%@", directory]);
++}
++
++static BOOL ensureDirectory(NSString* path, NSError** error)
++{
++    struct stat status;
++    if (lstat(path.fileSystemRepresentation, &status) == 0)
++    {
++        if (!S_ISDIR(status.st_mode))
++            return fail(error, [NSString stringWithFormat:@"UserData path is not a directory (symbolic links are not allowed):\n%@", path]);
++    }
++    else
++    {
++        if (errno != ENOENT)
++        {
++            int savedError = errno;
++            return fail(error, [NSString stringWithFormat:@"Cannot inspect UserData directory:\n%@\n%s", path, strerror(savedError)]);
++        }
++        NSError* createError = nil;
++        if (![[NSFileManager defaultManager] createDirectoryAtPath:path
++                                       withIntermediateDirectories:NO
++                                                        attributes:nil
++                                                             error:&createError])
++        {
++            return fail(error, [NSString stringWithFormat:@"Cannot create UserData directory:\n%@\n%@", path, createError.localizedDescription]);
++        }
++    }
++    if (access(path.fileSystemRepresentation, W_OK | X_OK) != 0)
++        return fail(error, [NSString stringWithFormat:@"UserData directory is not writable:\n%@", path]);
++    return YES;
++}
++
++OXRLaunchPaths* OXRPrepareLaunch(NSString* bundlePath, NSError** error)
++{
++    NSString* root = [[bundlePath stringByResolvingSymlinksInPath] stringByDeletingLastPathComponent];
++    NSString* game = [root stringByAppendingPathComponent:@"game"];
++    if (!requireDirectory(game, error))
++        return nil;
++
++    NSArray<NSString*>* requiredFiles = @[
++        @"fsgame.ltx", @"resources/configs.db",
++        @"resources/resources.db0", @"resources/resources.db1", @"resources/resources.db2",
++        @"resources/resources.db3", @"resources/resources.db4",
++        @"levels/levels.db0", @"levels/levels.db1", @"patches/xpatch_02.db"
++    ];
++    for (NSString* file in requiredFiles)
++    {
++        if (!requireFile([game stringByAppendingPathComponent:file], error))
++            return nil;
++    }
++    if (!requireLocalizationArchive(game, error))
++        return nil;
++
++    NSString* engine = [[bundlePath stringByResolvingSymlinksInPath]
++        stringByAppendingPathComponent:@"Contents/MacOS/xr_3da"];
++    if (!requireFile(engine, error) || access(engine.fileSystemRepresentation, X_OK) != 0)
++    {
++        fail(error, [NSString stringWithFormat:@"Release engine executable is missing or not executable:\n%@", engine]);
++        return nil;
++    }
++
++    NSString* userData = [root stringByAppendingPathComponent:@"UserData"];
++    if (!ensureDirectory(userData, error))
++        return nil;
++    for (NSString* name in @[@"savedgames", @"logs", @"screenshots"])
++    {
++        if (!ensureDirectory([userData stringByAppendingPathComponent:name], error))
++            return nil;
++    }
++
++    NSString* config = [userData stringByAppendingPathComponent:@"user.ltx"];
++    struct stat status;
++    if (lstat(config.fileSystemRepresentation, &status) == 0)
++    {
++        if (!S_ISREG(status.st_mode) || status.st_nlink != 1)
++        {
++            fail(error, [NSString stringWithFormat:@"User configuration must be a regular file, not a link:\n%@", config]);
++            return nil;
++        }
++    }
++    else if (errno != ENOENT)
++    {
++        int savedError = errno;
++        fail(error, [NSString stringWithFormat:@"Cannot inspect user configuration:\n%@\n%s", config, strerror(savedError)]);
++        return nil;
++    }
++
++    OXRLaunchPaths* paths = [OXRLaunchPaths new];
++    paths.game = game;
++    paths.engine = engine;
++    return paths;
++}
++
++BOOL OXRExecuteEngine(OXRLaunchPaths* paths, NSError** error)
++{
++    if (chdir(paths.game.fileSystemRepresentation) != 0)
++    {
++        int savedError = errno;
++        return fail(error, [NSString stringWithFormat:@"Cannot enter game directory:\n%@\n%s", paths.game, strerror(savedError)]);
++    }
++
++    const char* executable = paths.engine.fileSystemRepresentation;
++    char* const arguments[] = { (char*)executable, "-overlaypath", "../UserData", "-isolated_user_profile",
++                                "-release_shader_overlay", NULL };
++    execv(executable, arguments);
++    int savedError = errno;
++    return fail(error, [NSString stringWithFormat:@"Cannot start Release engine:\n%@\n%s", paths.engine, strerror(savedError)]);
++}
+diff --git a/tools/macos-release-launcher/launcher_tests.m b/tools/macos-release-launcher/launcher_tests.m
+new file mode 100644
+--- /dev/null
++++ b/tools/macos-release-launcher/launcher_tests.m
+@@ -0,0 +1,154 @@
++#import "launcher.h"
++
++#include <sys/stat.h>
++
++static void check(BOOL condition, NSString* message)
++{
++    if (!condition)
++    {
++        fprintf(stderr, "FAIL: %s\n", message.UTF8String);
++        exit(1);
++    }
++}
++
++static void makeDirectory(NSString* path)
++{
++    NSError* error = nil;
++    check([[NSFileManager defaultManager] createDirectoryAtPath:path
++                                   withIntermediateDirectories:YES
++                                                    attributes:nil
++                                                         error:&error],
++          [NSString stringWithFormat:@"create %@: %@", path, error]);
++}
++
++static void writeFile(NSString* path, NSString* contents)
++{
++    makeDirectory(path.stringByDeletingLastPathComponent);
++    NSError* error = nil;
++    check([contents writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:&error],
++          [NSString stringWithFormat:@"write %@: %@", path, error]);
++}
++
++int main(int argc, const char* argv[])
++{
++    @autoreleasepool
++    {
++        check(argc == 3, @"Expected launcher bundle path and test directory");
++        NSFileManager* fm = [NSFileManager defaultManager];
++        NSString* root = [@(argv[2]) stringByAppendingPathComponent:
++            [NSString stringWithFormat:@"OpenXRay Launcher Test %@", NSUUID.UUID.UUIDString]];
++        NSString* bundle = [root stringByAppendingPathComponent:@"OpenXRay COP.app"];
++        NSString* game = [root stringByAppendingPathComponent:@"game"];
++        NSString* userData = [root stringByAppendingPathComponent:@"UserData"];
++        NSError* error = nil;
++        makeDirectory(root);
++        check([fm copyItemAtPath:@(argv[1]) toPath:bundle error:&error], error.description);
++        NSString* engine = [bundle stringByAppendingPathComponent:@"Contents/MacOS/xr_3da"];
++        if ([fm fileExistsAtPath:engine])
++            check([fm removeItemAtPath:engine error:&error], error.description);
++
++        check(OXRPrepareLaunch(bundle, &error) == nil &&
++              [error.localizedDescription containsString:@"game"], @"Missing game must fail");
++        check(![fm fileExistsAtPath:game] && ![fm fileExistsAtPath:userData], @"Missing game must not create directories");
++
++        makeDirectory(game);
++        error = nil;
++        check(OXRPrepareLaunch(bundle, &error) == nil &&
++              [error.localizedDescription containsString:@"fsgame.ltx"], @"Missing fsgame.ltx must fail");
++        check(![fm fileExistsAtPath:userData], @"Incomplete game must not create UserData");
++
++        NSArray<NSString*>* files = @[
++            @"fsgame.ltx", @"resources/configs.db", @"resources/resources.db0",
++            @"resources/resources.db1", @"resources/resources.db2", @"resources/resources.db3",
++            @"resources/resources.db4", @"levels/levels.db0", @"levels/levels.db1",
++            @"patches/xpatch_02.db", @"localization/xenglish.db"
++        ];
++        for (NSString* file in files)
++            writeFile([game stringByAppendingPathComponent:file], @"fixture");
++
++        NSString* missingArchive = [game stringByAppendingPathComponent:@"resources/resources.db3"];
++        check([fm removeItemAtPath:missingArchive error:&error], error.description);
++        error = nil;
++        check(OXRPrepareLaunch(bundle, &error) == nil &&
++              [error.localizedDescription containsString:@"resources.db3"], @"Missing archive must fail");
++        check(![fm fileExistsAtPath:userData], @"Missing archive must not create UserData");
++        writeFile(missingArchive, @"fixture");
++
++        NSString* localization = [game stringByAppendingPathComponent:@"localization/xenglish.db"];
++        writeFile(localization, @"");
++        error = nil;
++        check(OXRPrepareLaunch(bundle, &error) == nil &&
++              [error.localizedDescription containsString:@"localization"], @"Empty localization archive must fail");
++        writeFile(localization, @"fixture");
++
++        error = nil;
++        check(OXRPrepareLaunch(bundle, &error) == nil &&
++              [error.localizedDescription containsString:@"xr_3da"], @"Missing engine must fail");
++        check(![fm fileExistsAtPath:userData], @"Missing engine must not create UserData");
++
++        writeFile(engine, @"#!/bin/sh\nprintf '%s\\n' \"$PWD\" \"$@\" > '../UserData/launch-result'\n");
++        check(chmod(engine.fileSystemRepresentation, 0755) == 0, @"Make stub executable");
++
++        OXRLaunchPaths* paths = OXRPrepareLaunch(bundle, &error);
++        check(paths != nil && [paths.game isEqualToString:game], @"Valid installation must be prepared");
++        for (NSString* name in @[@"savedgames", @"logs", @"screenshots"])
++        {
++            BOOL isDirectory = NO;
++            check([fm fileExistsAtPath:[userData stringByAppendingPathComponent:name] isDirectory:&isDirectory] &&
++                  isDirectory, [NSString stringWithFormat:@"UserData/%@ must exist", name]);
++        }
++        NSString* profile = [userData stringByAppendingPathComponent:@"user.ltx"];
++        NSString* save = [userData stringByAppendingPathComponent:@"savedgames/existing.sav"];
++        writeFile(profile, @"existing settings");
++        writeFile(save, @"existing save");
++        check(OXRPrepareLaunch(bundle, &error) != nil, @"Existing profile must be accepted");
++        check([[NSString stringWithContentsOfFile:profile encoding:NSUTF8StringEncoding error:&error]
++               isEqualToString:@"existing settings"], @"Existing settings must not change");
++        check([[NSString stringWithContentsOfFile:save encoding:NSUTF8StringEncoding error:&error]
++               isEqualToString:@"existing save"], @"Existing save must not change");
++
++        NSString* gameProfile = [game stringByAppendingPathComponent:@"user.ltx"];
++        writeFile(gameProfile, @"game settings");
++        check([fm removeItemAtPath:profile error:&error], error.description);
++        check([fm createSymbolicLinkAtPath:profile withDestinationPath:gameProfile error:&error], error.description);
++        error = nil;
++        check(OXRPrepareLaunch(bundle, &error) == nil &&
++              [error.localizedDescription containsString:@"not a link"], @"Linked user configuration must fail");
++        check([fm removeItemAtPath:profile error:&error], error.description);
++        check([fm linkItemAtPath:gameProfile toPath:profile error:&error], error.description);
++        error = nil;
++        check(OXRPrepareLaunch(bundle, &error) == nil &&
++              [error.localizedDescription containsString:@"not a link"], @"Hard-linked user configuration must fail");
++        check([fm removeItemAtPath:profile error:&error], error.description);
++        writeFile(profile, @"existing settings");
++
++        NSString* screenshots = [userData stringByAppendingPathComponent:@"screenshots"];
++        check([fm removeItemAtPath:screenshots error:&error], error.description);
++        check([fm createSymbolicLinkAtPath:screenshots withDestinationPath:game error:&error], error.description);
++        error = nil;
++        check(OXRPrepareLaunch(bundle, &error) == nil &&
++              [error.localizedDescription containsString:@"symbolic links"], @"UserData symlinks must fail");
++        check([fm removeItemAtPath:screenshots error:&error], error.description);
++        makeDirectory(screenshots);
++
++        NSTask* task = [NSTask new];
++        task.executableURL = [NSURL fileURLWithPath:
++            [bundle stringByAppendingPathComponent:@"Contents/MacOS/OpenXRay COP"]];
++        check([task launchAndReturnError:&error], error.description);
++        [task waitUntilExit];
++        check(task.terminationStatus == 0, @"Stub engine launch must succeed");
++        NSString* result = [NSString stringWithContentsOfFile:
++            [userData stringByAppendingPathComponent:@"launch-result"]
++            encoding:NSUTF8StringEncoding error:&error];
++        char* canonicalGame = realpath(game.fileSystemRepresentation, NULL);
++        check(canonicalGame != NULL, @"Resolve fixture game path");
++        NSString* expected = [NSString stringWithFormat:@"%s\n-overlaypath\n../UserData\n-isolated_user_profile\n-release_shader_overlay\n", canonicalGame];
++        free(canonicalGame);
++        check([result isEqualToString:expected],
++              [NSString stringWithFormat:@"Working directory and arguments differ.\nExpected: %@Actual: %@", expected, result]);
++
++        check([fm removeItemAtPath:root error:&error], error.description);
++        printf("Launcher tests passed.\n");
++        return 0;
++    }
++}
+diff --git a/tools/macos-release-launcher/main.m b/tools/macos-release-launcher/main.m
+new file mode 100644
+--- /dev/null
++++ b/tools/macos-release-launcher/main.m
+@@ -0,0 +1,22 @@
++#import <AppKit/AppKit.h>
++#import "launcher.h"
++
++int main(void)
++{
++    @autoreleasepool
++    {
++        NSError* error = nil;
++        OXRLaunchPaths* paths = OXRPrepareLaunch(NSBundle.mainBundle.bundlePath, &error);
++        if (paths && OXRExecuteEngine(paths, &error))
++            return 0;
++
++        fprintf(stderr, "OpenXRay COP: %s\n", error.localizedDescription.UTF8String);
++        [NSApplication sharedApplication];
++        NSAlert* alert = [NSAlert new];
++        alert.messageText = @"Cannot start OpenXRay COP";
++        alert.informativeText = error.localizedDescription;
++        alert.alertStyle = NSAlertStyleCritical;
++        [alert runModal];
++        return 1;
++    }
++}
+diff --git a/tools/macos-release-launcher/profile_probe.cpp b/tools/macos-release-launcher/profile_probe.cpp
+new file mode 100644
+--- /dev/null
++++ b/tools/macos-release-launcher/profile_probe.cpp
+@@ -0,0 +1,101 @@
++#include "xrEngine/stdafx.h"
++#include "xrEngine/XR_IOConsole.h"
++#include "xrEngine/xr_ioc_cmd.h"
++#include "xrEngine/x_ray.h"
++
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <unistd.h>
++
++void InitConsole();
++void destroyConsole();
++
++int main(int argc, char** argv)
++{
++    if (argc >= 3 && std::strcmp(argv[1], "input-capture") == 0)
++        return ReleaseInputCaptureEnabled() == (std::strcmp(argv[2], "enabled") == 0) ? 0 : 1;
++
++    if (argc != 4)
++        return 2;
++
++    const bool legacy = std::strcmp(argv[2], "legacy") == 0;
++    const char* commandLine = legacy ? "-overlaypath ../UserData -ltx ignored.ltx" :
++        "-overlaypath ../UserData -isolated_user_profile -ltx ignored.ltx";
++    xrDebug::Initialize(commandLine);
++    Core.Initialize("ProfileProbe", commandLine, true);
++    char settingsText[] = "[sound]\nocclusion_scale = 0.3\n";
++    IReader settingsReader(settingsText, sizeof(settingsText) - 1);
++    CInifile* settings = xr_new<CInifile>(&settingsReader);
++    pSettings = settings;
++    InitConsole();
++
++    int value = 7;
++    CCC_Integer probe("profile_probe", &value, 0, 100);
++    IConsole_Command* load = Console->Commands.find("cfg_load")->second;
++    IConsole_Command* save = Console->Commands.find("cfg_save")->second;
++    Console->Commands.clear();
++    Console->AddCommand(load);
++    Console->AddCommand(save);
++    Console->AddCommand(&probe);
++
++    bool ok = std::strcmp(Console->ConfigFile, legacy ? "ignored.ltx" : "user.ltx") == 0;
++    const char* aliases[] = { "$app_data_root$", "$logs$", "$screenshots$", "$game_saves$" };
++    const char* expectedPaths[] = {
++        "..\\UserData\\", "..\\UserData\\logs\\", "..\\UserData\\screenshots\\", "..\\UserData\\savedgames\\"
++    };
++    for (size_t i = 0; i < 4; ++i)
++        ok &= std::strcmp(FS.get_path(aliases[i])->m_Path, expectedPaths[i]) == 0;
++
++    string_path oldProfile;
++    FS.update_path(oldProfile, "$fs_root$", "_appdata_/user.ltx");
++    restore_path_separators(oldProfile);
++    if (!legacy)
++        ok &= !FS.exist(oldProfile);
++
++    const int expected = std::atoi(argv[1]);
++    CCC_LoadCFG_custom rendererLikePass("profile_probe ");
++    rendererLikePass.Execute(Console->ConfigFile);
++    ok &= value == expected;
++    value = 7;
++    Console->ExecuteScript(Console->ConfigFile);
++    ok &= value == expected;
++    if (!legacy)
++    {
++        value = 7;
++        Console->Execute("cfg_load ./user.ltx");
++        ok &= value == expected;
++        Console->Execute("cfg_save ../game/user.ltx");
++    }
++
++    if (std::strcmp(argv[2], "crash") == 0)
++    {
++        std::fflush(stdout);
++        _exit(ok ? 0 : 1);
++    }
++
++    if (std::strcmp(argv[2], "save") == 0)
++    {
++        value = std::atoi(argv[3]);
++        Console->Execute("cfg_save");
++        value = 7;
++        Console->ExecuteScript(Console->ConfigFile);
++        ok &= value == std::atoi(argv[3]);
++    }
++
++    for (const char* alias : { "$screenshots$", "$game_saves$" })
++    {
++        IWriter* writer = FS.w_open(alias, "profile-probe.bin");
++        ok &= writer && writer->valid();
++        if (writer)
++        {
++            writer->w_stringZ("fixture");
++            FS.w_close(writer);
++        }
++    }
++    destroyConsole();
++    pSettings = nullptr;
++    xr_delete(settings);
++    Core._destroy();
++    return ok ? 0 : 1;
++}
+diff --git a/tools/macos-release-launcher/profile_tests.m b/tools/macos-release-launcher/profile_tests.m
+new file mode 100644
+--- /dev/null
++++ b/tools/macos-release-launcher/profile_tests.m
+@@ -0,0 +1,141 @@
++#import <Foundation/Foundation.h>
++
++#include <sys/stat.h>
++
++static void check(BOOL condition, NSString* message)
++{
++    if (!condition)
++    {
++        fprintf(stderr, "FAIL: %s\n", message.UTF8String);
++        exit(1);
++    }
++}
++
++static void directory(NSString* path)
++{
++    NSError* error = nil;
++    check([[NSFileManager defaultManager] createDirectoryAtPath:path withIntermediateDirectories:YES
++                                                     attributes:nil error:&error], error.description);
++}
++
++static void writeFile(NSString* path, NSString* text)
++{
++    directory(path.stringByDeletingLastPathComponent);
++    NSError* error = nil;
++    check([text writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:&error], error.description);
++}
++
++static NSString* readFile(NSString* path)
++{
++    NSError* error = nil;
++    NSString* text = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:&error];
++    check(text != nil, error.description);
++    return text;
++}
++
++static void runProbe(NSString* probe, NSString* game, NSString* expected, NSString* mode, NSString* saved)
++{
++    NSTask* task = [NSTask new];
++    task.executableURL = [NSURL fileURLWithPath:probe];
++    task.currentDirectoryURL = [NSURL fileURLWithPath:game];
++    task.arguments = @[expected, mode, saved];
++    NSError* error = nil;
++    check([task launchAndReturnError:&error], error.description);
++    [task waitUntilExit];
++    check(task.terminationStatus == 0, [NSString stringWithFormat:@"Profile probe failed: %@", mode]);
++}
++
++static void checkInputCapture(NSString* probe, NSArray<NSString*>* arguments, BOOL enabled)
++{
++    NSTask* task = [NSTask new];
++    task.executableURL = [NSURL fileURLWithPath:probe];
++    task.arguments = [@[@"input-capture", enabled ? @"enabled" : @"disabled"] arrayByAddingObjectsFromArray:arguments];
++    NSError* error = nil;
++    check([task launchAndReturnError:&error], error.description);
++    [task waitUntilExit];
++    check(task.terminationStatus == 0, [NSString stringWithFormat:@"Input capture arguments failed: %@", arguments]);
++}
++
++int main(int argc, const char* argv[])
++{
++    @autoreleasepool
++    {
++        check(argc == 3, @"Expected probe and test directory");
++        NSFileManager* fm = [NSFileManager defaultManager];
++        NSString* root = [@(argv[2]) stringByAppendingPathComponent:
++            [NSString stringWithFormat:@"Profile Isolation Test %@", NSUUID.UUID.UUIDString]];
++        NSString* game = [root stringByAppendingPathComponent:@"game"];
++        NSString* user = [root stringByAppendingPathComponent:@"UserData"];
++        NSString* gameConfig = [game stringByAppendingPathComponent:@"user.ltx"];
++        NSString* oldConfig = [game stringByAppendingPathComponent:@"_appdata_/user.ltx"];
++        NSString* config = [user stringByAppendingPathComponent:@"user.ltx"];
++        NSString* probe = @(argv[1]);
++        checkInputCapture(probe, @[@"-overlaypath", @"../UserData", @"-isolated_user_profile",
++                                   @"-release_shader_overlay"], YES);
++        checkInputCapture(probe, @[@"-isolated_user_profile", @"-i", @"-release_shader_overlay"], NO);
++        checkInputCapture(probe, @[@"-overlaypath", @"folder -i test", @"-input"], YES);
++        checkInputCapture(probe, @[], YES);
++        writeFile([game stringByAppendingPathComponent:@"fsgame.ltx"],
++            @"$app_data_root$ = true|false|$fs_root$|_appdata_\\\n"
++             "$arch_dir$ = false|false|$fs_root$\n"
++             "$logs$ = true|false|$fs_root$|wronglogs\\\n"
++             "$screenshots$ = true|false|$fs_root$|wrongscreenshots\\\n"
++             "$game_saves$ = true|false|$fs_root$|wrongsaves\\\n");
++        writeFile(gameConfig, @"profile_probe 90\n");
++        writeFile(oldConfig, @"profile_probe 80\n");
++        writeFile([game stringByAppendingPathComponent:@"ignored.ltx"], @"profile_probe 95\n");
++        for (NSString* name in @[@"logs", @"screenshots", @"savedgames"])
++            directory([user stringByAppendingPathComponent:name]);
++
++        runProbe(probe, game, @"7", @"crash", @"0");
++        check(![fm fileExistsAtPath:config], @"Interrupted first launch must not create user.ltx");
++        runProbe(probe, game, @"7", @"save", @"42");
++        check([readFile(config) containsString:@"profile_probe 42"], @"First normal shutdown must save defaults");
++        runProbe(probe, game, @"42", @"crash", @"0");
++
++        writeFile(config, @"profile_probe 35\n");
++        writeFile([user stringByAppendingPathComponent:@".xrignore"], @"fixture");
++        runProbe(probe, game, @"35", @"crash", @"0");
++        check([readFile(config) isEqualToString:@"profile_probe 35\n"], @"Existing profile must not be overwritten on launch");
++        runProbe(probe, game, @"35", @"save", @"62");
++        check([readFile(config) containsString:@"profile_probe 62"], @"Normal shutdown must persist settings");
++
++        NSError* error = nil;
++        check(chmod(config.fileSystemRepresentation, 0000) == 0, @"Make fixture profile unreadable");
++        runProbe(probe, game, @"7", @"unsafe", @"0");
++        check(chmod(config.fileSystemRepresentation, 0600) == 0, @"Restore fixture profile permissions");
++        check([readFile(config) containsString:@"profile_probe 62"], @"Unreadable profile must not be overwritten");
++
++        check([fm removeItemAtPath:config error:&error], error.description);
++        check([fm createSymbolicLinkAtPath:config withDestinationPath:gameConfig error:&error], error.description);
++        runProbe(probe, game, @"7", @"unsafe", @"0");
++        check([readFile(gameConfig) isEqualToString:@"profile_probe 90\n"], @"Linked profile must not modify game settings");
++        check([readFile(oldConfig) isEqualToString:@"profile_probe 80\n"], @"Old game profile must remain unchanged");
++        for (NSString* name in @[@"wronglogs", @"wrongscreenshots", @"wrongsaves"])
++            check(![fm fileExistsAtPath:[game stringByAppendingPathComponent:name]], @"Wrong game profile path was used");
++        for (NSString* name in @[@"screenshots/profile-probe.bin", @"savedgames/profile-probe.bin"])
++            check([fm fileExistsAtPath:[user stringByAppendingPathComponent:name]], @"Profile output was not created");
++        check([fm contentsOfDirectoryAtPath:[user stringByAppendingPathComponent:@"logs"] error:&error].count > 0,
++              @"Log must be created in UserData/logs");
++
++        NSString* legacyRoot = [root stringByAppendingPathComponent:@"legacy"];
++        NSString* legacyGame = [legacyRoot stringByAppendingPathComponent:@"game"];
++        NSString* legacyUser = [legacyRoot stringByAppendingPathComponent:@"UserData"];
++        writeFile([legacyGame stringByAppendingPathComponent:@"fsgame.ltx"],
++            @"$app_data_root$ = true|false|$fs_root$|_appdata_\\\n"
++             "$arch_dir$ = false|false|$fs_root$\n"
++             "$logs$ = true|false|$app_data_root$|logs\\\n"
++             "$screenshots$ = true|false|$app_data_root$|screenshots\\\n"
++             "$game_saves$ = true|false|$app_data_root$|savedgames\\\n");
++        writeFile([legacyGame stringByAppendingPathComponent:@"ignored.ltx"], @"profile_probe 95\n");
++        for (NSString* name in @[@"logs", @"screenshots", @"savedgames"])
++            directory([legacyUser stringByAppendingPathComponent:name]);
++        runProbe(probe, legacyGame, @"95", @"legacy", @"0");
++        check([readFile([legacyGame stringByAppendingPathComponent:@"ignored.ltx"]) isEqualToString:@"profile_probe 95\n"],
++              @"Legacy config loading must remain unchanged");
++
++        check([fm removeItemAtPath:root error:&error], error.description);
++        printf("Profile isolation tests passed.\n");
++        return 0;
++    }
++}
+diff --git a/tools/macos-release-launcher/shader_lua_probe.cpp b/tools/macos-release-launcher/shader_lua_probe.cpp
+new file mode 100644
+--- /dev/null
++++ b/tools/macos-release-launcher/shader_lua_probe.cpp
+@@ -0,0 +1,91 @@
++#include "Layers/xrRenderPC_GL/stdafx.h"
++#include "Layers/xrRender/ResourceManager.h"
++#include "xrScriptEngine/script_engine.hpp"
++#include "xrScriptEngine/script_space.hpp"
++#include "Layers/xrRenderPC_GL/ReleaseShaderFiles.h"
++#include "Layers/xrRenderPC_GL/ReleaseShaderLua.h"
++
++#include <cstring>
++
++using namespace xray::render::render_gl;
++
++int main(int argc, char** argv)
++{
++    if (argc != 3 && argc != 4)
++        return 2;
++
++    const char* commandLine = argc == 4 ? "-release_shader_overlay -_g" : "-release_shader_overlay";
++    xrDebug::Initialize(commandLine);
++    Core.Initialize("ShaderLuaProbe", commandLine, true);
++    xr_strcpy(Core.ApplicationPath, argv[1]);
++    char config[] = "[lua_scripting]\n";
++    IReader configReader(config, sizeof(config) - 1);
++    CInifile settings(&configReader);
++    pSettingsOpenXRay = &settings;
++    bool ok = true;
++    {
++        CScriptEngine legacy(false, false);
++        legacy.init(nullptr, false);
++        const char source[] = "function normal() return 1 end";
++        const bool loaded = legacy.load_buffer(legacy.lua(), source, sizeof(source) - 1, "@legacy", "LegacyOnly");
++        ok &= loaded;
++        if (loaded)
++            ok &= lua_pcall(legacy.lua(), 0, 0, 0) == 0;
++        ok &= legacy.object("LegacyOnly", "normal", LUA_TFUNCTION);
++        ok &= !legacy.object("legacyonly", "normal", LUA_TFUNCTION);
++    }
++    {
++        CResourceManager resources;
++        CScriptEngine& engine = resources.ScriptEngine;
++        engine.init(nullptr, false);
++        const auto scripts = list_release_shader_scripts();
++        xr_string error;
++        const xr_vector<ReleaseShaderScript> collision = {{"Alpha.s", ""}, {"alpha.s", ""}};
++        ok &= !setup_release_shader_namespaces(engine.lua(), collision, error) &&
++            error.find("Conflicting shader namespace") != xr_string::npos;
++        const xr_vector<ReleaseShaderScript> globalCollision = {{"Math.s", ""}};
++        error.clear();
++        ok &= !setup_release_shader_namespaces(engine.lua(), globalCollision, error) &&
++            error.find("conflicts with existing Lua global") != xr_string::npos;
++        error.clear();
++        ok &= setup_release_shader_namespaces(engine.lua(), scripts, error);
++        for (const auto& script : scripts)
++        {
++            string_path name;
++            xr_strcpy(name, script.name.c_str());
++            *strext(name) = 0;
++            if (!name[0])
++                xr_strcpy(name, CScriptEngine::GlobalNamespace);
++            else
++                ok &= release_shader_namespace_available(engine.lua(), name);
++            ok &= engine.load_file_into_namespace(script.path.c_str(), name, true);
++        }
++
++        string256 query;
++        xr_strcpy(query, "AlPhA");
++        normalize_release_shader_namespace(query);
++        ok &= engine.object(query, "normal", LUA_TFUNCTION);
++        xr_strcpy(query, "BeTa");
++        normalize_release_shader_namespace(query);
++        ok &= engine.object(query, "value", LUA_TFUNCTION);
++        ok &= resources._lua_HasShader("ALPhA");
++        ok &= resources._lua_HasShader("BeTa");
++        const char* check =
++            "assert(AlPhA.normal() == 42); "
++            "assert(bEtA.value() == 22); "
++            "assert(CUSTOM.at_load == 22); "
++            "assert(custom.nested() == 5); "
++            "assert(user_global == 7); "
++            "local ok, message = pcall(function() ALPHA = {} end); "
++            "assert(not ok and string.find(message, 'Conflicting shader namespace', 1, true))";
++        if (luaL_dostring(engine.lua(), check))
++        {
++            fprintf(stderr, "Lua shader namespace test: %s\n", lua_tostring(engine.lua(), -1));
++            lua_pop(engine.lua(), 1);
++            ok = false;
++        }
++    }
++    pSettingsOpenXRay = nullptr;
++    Core._destroy();
++    return ok ? 0 : 1;
++}
+diff --git a/tools/macos-release-launcher/shader_probe.cpp b/tools/macos-release-launcher/shader_probe.cpp
+new file mode 100644
+--- /dev/null
++++ b/tools/macos-release-launcher/shader_probe.cpp
+@@ -0,0 +1,104 @@
++#include "xrCore/stdafx.h"
++#include "Layers/xrRenderPC_GL/ReleaseShaderFiles.h"
++
++#include <cstring>
++#include <string>
++
++using namespace xray::render::render_gl;
++
++static bool read_equals(IReader* reader, const char* expected)
++{
++    if (!reader)
++        return false;
++    const bool equal = std::string(static_cast<const char*>(reader->pointer()), reader->length()) == expected;
++    FS.r_close(reader);
++    return equal;
++}
++
++int main(int argc, char** argv)
++{
++    if (argc < 4 || argc > 6)
++        return 2;
++
++    const bool legacy = std::strcmp(argv[1], "legacy") == 0;
++    const bool flag = std::strcmp(argv[1], "flag") == 0;
++    if ((flag || std::strcmp(argv[1], "file") == 0 || std::strcmp(argv[1], "steep") == 0) && argc < 5)
++        return 2;
++    const bool one = std::strcmp(argv[3], "one") == 0;
++    const bool multiple = std::strcmp(argv[3], "multiple") == 0;
++    const char* commandLine = flag ? argv[3] : legacy ? "" : "-release_shader_overlay";
++    xrDebug::Initialize(commandLine);
++    Core.Initialize("ShaderProbe", commandLine, true);
++    if (std::strcmp(argv[2], "auto") != 0)
++        xr_strcpy(Core.ApplicationPath, argv[2]);
++
++    bool ok = true;
++    if (flag)
++        ok = release_shader_overlay_enabled() == (std::strcmp(argv[4], "yes") == 0);
++    else if (std::strcmp(argv[1], "steep") == 0)
++        ok = release_steep_shader_exists(argv[3]) == (std::strcmp(argv[4], "yes") == 0);
++    else if (std::strcmp(argv[1], "readiness") == 0)
++        ok = release_shader_resources_ready() == (std::strcmp(argv[3], "ready") == 0);
++    else if (std::strcmp(argv[1], "file") == 0)
++    {
++        ok = true;
++        IReader* reader = open_release_shader(argv[3]);
++        if (std::strcmp(argv[4], "MISSING") == 0)
++        {
++            ok &= reader == nullptr;
++            if (reader)
++                FS.r_close(reader);
++        }
++        else
++            ok &= read_equals(reader, argv[4]);
++    }
++    else if (legacy)
++    {
++        string_path path;
++        FS.update_path(path, "$game_shaders$", "gl\\shader_a.vs");
++        ok &= read_equals(FS.r_open(path), "user-a");
++        FS.update_path(path, "$game_shaders$", "gl\\shader_c.vs");
++        IReader* absent = FS.r_open(path);
++        ok &= absent == nullptr;
++        if (absent)
++            FS.r_close(absent);
++    }
++    else
++    {
++        ok &= release_shader_overlay_enabled() && release_shader_resources_ready();
++        ok &= read_equals(open_release_shader("shader_a.vs"), multiple ? "user-a" : "app-a");
++        ok &= read_equals(open_release_shader("shader_b.vs"), one || multiple ? "user-b" : "app-b");
++        ok &= read_equals(open_release_shader("shader_c.vs"), "app-c");
++        ok &= read_equals(open_release_shader("nested\\include.h"), multiple ?
++            "user-include\n#include \"nested\\v_TL.h\"\nend" :
++            "app-include\n#include \"nested\\v_TL.h\"\nend");
++        ok &= open_release_shader("missing.vs") == nullptr;
++
++        const auto scripts = list_release_shader_scripts();
++        bool global = false, alpha = false, beta = false, custom = false;
++        for (const auto& script : scripts)
++        {
++            IReader* reader = FS.r_open(script.path.c_str());
++            if (script.name == ".s")
++                global = read_equals(reader, multiple ? "user-global" : "app-global");
++            else if (script.name == "alpha.s")
++                alpha = read_equals(reader, multiple ? "user-alpha" : "app-alpha");
++            else if (script.name == "beta.s")
++                beta = read_equals(reader, "app-beta");
++            else if (script.name == "custom.s")
++                custom = read_equals(reader, "user-custom");
++            else
++            {
++                if (reader)
++                    FS.r_close(reader);
++                ok = false;
++            }
++        }
++        ok &= global && alpha && beta && custom == multiple && scripts.size() == (multiple ? 4 : 3);
++    }
++
++    Core._destroy();
++    if (!ok)
++        fprintf(stderr, "Shader probe failed: %s %s\n", argv[1], argv[3]);
++    return ok ? 0 : 1;
++}
+diff --git a/tools/macos-release-launcher/shader_source_probe.cpp b/tools/macos-release-launcher/shader_source_probe.cpp
+new file mode 100644
+--- /dev/null
++++ b/tools/macos-release-launcher/shader_source_probe.cpp
+@@ -0,0 +1,87 @@
++#include "Layers/xrRenderPC_GL/rgl_shaders.cpp"
++
++#include <cstring>
++#include <string>
++
++using namespace xray::render::render_gl;
++
++namespace xray::render::render_gl
++{
++IReader* open_shader(pcstr shader);
++}
++
++int main(int argc, char** argv)
++{
++    if (argc < 4 || argc > 6)
++        return 2;
++
++    const bool legacy = std::strcmp(argv[1], "legacy") == 0;
++    const bool reference = std::strcmp(argv[1], "reference") == 0;
++    if (reference && argc != 6)
++        return 2;
++    const char* commandLine = legacy ? "" : "-release_shader_overlay";
++    xrDebug::Initialize(commandLine);
++    Core.Initialize("ShaderSourceProbe", commandLine, true);
++    if (std::strcmp(argv[2], "auto") != 0)
++        xr_strcpy(Core.ApplicationPath, argv[2]);
++    if (reference)
++    {
++        FS.get_path("$fs_root$")->_set_root(argv[4]);
++        bool ok = true;
++        for (const char* name : {"model_distort_inv.vs", "accum_volumetric_sun_normal.ps"})
++        {
++            IReader* reader = open_shader(name);
++            if (!reader)
++            {
++                fprintf(stderr, "Missing source shader reference: %s\n", name);
++                ok = false;
++                continue;
++            }
++            shader_options_holder options;
++            options.finish();
++            shader_sources_manager sources;
++            sources.compile(reader, options);
++            std::string expanded;
++            for (size_t i = 0; i < sources.length(); ++i)
++                expanded += sources.get()[i];
++            if (std::strcmp(name, "model_distort_inv.vs") == 0)
++                ok &= expanded.find("abs(dot(view_position, view_normal))") != std::string::npos;
++            else
++                ok &= expanded.find("#undef USE_MINMAX_SM") != std::string::npos;
++            FS.r_close(reader);
++        }
++        Core._destroy();
++        return ok ? 0 : 1;
++    }
++    IReader* reader = open_shader(legacy ? "shader_a.vs" : "source.ps");
++    bool ok = reader != nullptr && release_shader_overlay_enabled() == !legacy;
++    if (reader && legacy)
++    {
++        ok &= std::string(static_cast<const char*>(reader->pointer()), reader->length()) == "user-a";
++        FS.r_close(reader);
++        IReader* missing = open_shader("shader_c.vs");
++        ok &= missing == nullptr;
++        if (missing)
++            FS.r_close(missing);
++    }
++    else if (reader)
++    {
++        shader_options_holder options;
++        options.finish();
++        shader_sources_manager sources;
++        sources.compile(reader, options);
++        std::string expanded;
++        for (size_t i = 0; i < sources.length(); ++i)
++            expanded += sources.get()[i];
++        const char* expected = std::strcmp(argv[3], "multiple") == 0 ?
++            "before\nuser-include\nuser-deep\n\nend\n\nafter\n" :
++            "before\napp-include\napp-deep\n\nend\n\nafter\n";
++        ok &= expanded == expected;
++        ok &= sources.source_crc() == crc32(expected, std::strlen(expected), 0);
++        FS.r_close(reader);
++    }
++    Core._destroy();
++    if (!ok)
++        fprintf(stderr, "Shader include/CRC probe failed: %s\n", argv[3]);
++    return ok ? 0 : 1;
++}
+diff --git a/tools/macos-release-launcher/shader_tests.m b/tools/macos-release-launcher/shader_tests.m
+new file mode 100644
+--- /dev/null
++++ b/tools/macos-release-launcher/shader_tests.m
+@@ -0,0 +1,228 @@
++#import <Foundation/Foundation.h>
++
++static void check(BOOL condition, NSString* message)
++{
++    if (!condition)
++    {
++        fprintf(stderr, "FAIL: %s\n", message.UTF8String);
++        exit(1);
++    }
++}
++
++static void writeFile(NSString* path, NSString* text)
++{
++    NSError* error = nil;
++    check([[NSFileManager defaultManager] createDirectoryAtPath:path.stringByDeletingLastPathComponent
++        withIntermediateDirectories:YES attributes:nil error:&error], error.description);
++    check([text writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:&error], error.description);
++}
++
++static void runProbeWithExpected(NSString* executable, NSString* game, NSString* macOS, NSString* mode,
++    NSString* stage, NSString* expected)
++{
++    NSTask* task = [NSTask new];
++    task.executableURL = [NSURL fileURLWithPath:executable];
++    task.currentDirectoryURL = [NSURL fileURLWithPath:game];
++    NSMutableArray<NSString*>* arguments = [NSMutableArray arrayWithArray:
++        expected ? @[mode, macOS, stage, expected] : @[mode, macOS, stage]];
++    if (![mode isEqualToString:@"legacy"] && ![mode isEqualToString:@"flag"])
++        [arguments addObject:@"-release_shader_overlay"];
++    task.arguments = arguments;
++    NSError* error = nil;
++    check([task launchAndReturnError:&error], error.description);
++    [task waitUntilExit];
++    check(task.terminationStatus == 0, [NSString stringWithFormat:@"Shader probe failed: %@ %@", mode, stage]);
++}
++
++static void runProbe(NSString* executable, NSString* game, NSString* macOS, NSString* mode, NSString* stage)
++{
++    runProbeWithExpected(executable, game, macOS, mode, stage, nil);
++}
++
++static void linkFile(NSString* link, NSString* target)
++{
++    NSError* error = nil;
++    check([[NSFileManager defaultManager] createSymbolicLinkAtPath:link withDestinationPath:target error:&error],
++        error.description);
++}
++
++int main(int argc, const char* argv[])
++{
++    @autoreleasepool
++    {
++        check(argc == 6, @"Expected shader probes, test directory, and source resource root");
++        NSFileManager* fm = [NSFileManager defaultManager];
++        NSString* root = [@(argv[2]) stringByAppendingPathComponent:
++            [NSString stringWithFormat:@"Shader Test %@", NSUUID.UUID.UUIDString]];
++        NSString* game = [root stringByAppendingPathComponent:@"game"];
++        NSString* app = [root stringByAppendingPathComponent:@"OpenXRay COP.app/Contents"];
++        NSString* macOS = [app stringByAppendingPathComponent:@"MacOS"];
++        NSString* defaults = [app stringByAppendingPathComponent:@"Resources/shaders/gl"];
++        NSString* overrides = [game stringByAppendingPathComponent:@"gamedata/shaders/gl"];
++        writeFile([game stringByAppendingPathComponent:@"fsgame.ltx"],
++            @"$app_data_root$ = true|false|$fs_root$|_appdata_\\\n"
++             "$arch_dir$ = false|false|$fs_root$\n"
++             "$game_data$ = true|false|$fs_root$|gamedata\\\n"
++             "$game_shaders$ = true|false|$game_data$|shaders\\\n"
++             "$logs$ = true|false|$app_data_root$|logs\\\n");
++        NSError* error = nil;
++        check([fm createDirectoryAtPath:macOS withIntermediateDirectories:YES attributes:nil error:&error],
++            error.description);
++        runProbe(@(argv[1]), game, macOS, @"readiness", @"empty");
++        check([fm createDirectoryAtPath:defaults withIntermediateDirectories:YES attributes:nil error:&error],
++            error.description);
++        runProbe(@(argv[1]), game, macOS, @"readiness", @"empty");
++        writeFile([defaults stringByAppendingPathComponent:@"skin.h"], @"skin");
++        runProbe(@(argv[1]), game, macOS, @"readiness", @"empty");
++        NSString* userSun = [overrides stringByAppendingPathComponent:@"accum_sun_near.ps"];
++        writeFile(userSun, @"user-sun");
++        runProbe(@(argv[1]), game, macOS, @"readiness", @"ready");
++        check([fm removeItemAtPath:userSun error:&error], error.description);
++        writeFile([defaults stringByAppendingPathComponent:@"accum_sun_near.ps"], @"sun");
++        runProbe(@(argv[1]), game, macOS, @"readiness", @"ready");
++        for (NSString* name in @[@"a", @"b", @"c"])
++            writeFile([defaults stringByAppendingPathComponent:[NSString stringWithFormat:@"shader_%@.vs", name]],
++                [@"app-" stringByAppendingString:name]);
++        writeFile([defaults stringByAppendingPathComponent:@"source.ps"],
++            @"before\n#include \"nested\\include.h\"\nafter");
++        writeFile([defaults stringByAppendingPathComponent:@"nested/include.h"],
++            @"app-include\n#include \"nested\\v_TL.h\"\nend");
++        writeFile([defaults stringByAppendingPathComponent:@"nested/v_tl.h"], @"app-deep");
++        writeFile([defaults stringByAppendingPathComponent:@".s"], @"app-global");
++        writeFile([defaults stringByAppendingPathComponent:@"alpha.s"], @"app-alpha");
++        writeFile([defaults stringByAppendingPathComponent:@"beta.s"], @"app-beta");
++        writeFile([defaults stringByAppendingPathComponent:@"nested/not-root.s"], @"ignored");
++
++        writeFile([app stringByAppendingPathComponent:@"Info.plist"],
++            @"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
++             "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" "
++             "\"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
++             "<plist version=\"1.0\"><dict>"
++             "<key>CFBundleExecutable</key><string>OpenXRay COP</string>"
++             "<key>CFBundleIdentifier</key><string>org.openxray.shader-test</string>"
++             "<key>CFBundlePackageType</key><string>APPL</string>"
++             "</dict></plist>\n");
++        NSString* bundledProbe = [macOS stringByAppendingPathComponent:@"xr_3da"];
++        check([fm copyItemAtPath:@(argv[1]) toPath:bundledProbe error:&error], error.description);
++        NSString* bundledSourceProbe = [macOS stringByAppendingPathComponent:@"source-probe"];
++        check([fm copyItemAtPath:@(argv[3]) toPath:bundledSourceProbe error:&error], error.description);
++
++        runProbe(@(argv[1]), game, macOS, @"overlay", @"none");
++        runProbe(@(argv[3]), game, macOS, @"source", @"none");
++        runProbeWithExpected(@(argv[1]), game, macOS, @"flag", @"-release_shader_overlay", @"yes");
++        runProbeWithExpected(@(argv[1]), game, macOS, @"flag", @"-other -release_shader_overlay -more", @"no");
++        runProbeWithExpected(@(argv[1]), game, macOS, @"flag", @"-release_shader_overlay_extra", @"no");
++        runProbeWithExpected(@(argv[1]), game, macOS, @"flag", @"x-release_shader_overlay", @"no");
++        runProbeWithExpected(@(argv[1]), game, macOS, @"flag", @"-other=-release_shader_overlay", @"no");
++        runProbeWithExpected(@(argv[1]), game, macOS, @"file", @"../outside.h", @"MISSING");
++        runProbeWithExpected(@(argv[1]), game, macOS, @"file", @"nested/../v_tl.h", @"MISSING");
++        runProbeWithExpected(@(argv[1]), game, macOS, @"file", @"/tmp/outside.h", @"MISSING");
++        runProbeWithExpected(@(argv[1]), game, macOS, @"file", @"nested\\v_TL.h", @"app-deep");
++        writeFile([defaults stringByAppendingPathComponent:@"space name.h"], @"space");
++        runProbeWithExpected(@(argv[1]), game, macOS, @"file", @"space name.h", @"space");
++        runProbeWithExpected(@(argv[1]), game, macOS, @"steep", @"deffer_impl_flat", @"no");
++        writeFile([defaults stringByAppendingPathComponent:@"deffer_impl_flat_steep.ps"], @"app-steep");
++        runProbeWithExpected(@(argv[1]), game, macOS, @"steep", @"deffer_impl_flat", @"yes");
++        writeFile([overrides stringByAppendingPathComponent:@"deffer_impl_flat_steep.ps"], @"user-steep");
++        runProbeWithExpected(@(argv[1]), game, macOS, @"steep", @"deffer_impl_flat", @"yes");
++        runProbeWithExpected(@(argv[1]), game, macOS, @"file", @"deffer_impl_flat_steep.ps", @"user-steep");
++        writeFile([defaults stringByAppendingPathComponent:@"accum_volumetric_sun_normal .ps"], @"app-legacy-sun");
++        runProbeWithExpected(@(argv[1]), game, macOS, @"file", @"accum_volumetric_sun_normal.ps", @"app-legacy-sun");
++        writeFile([overrides stringByAppendingPathComponent:@"accum_volumetric_sun_normal .ps"], @"user-legacy-sun");
++        writeFile([defaults stringByAppendingPathComponent:@"accum_volumetric_sun_normal.ps"], @"app-sun");
++        runProbeWithExpected(@(argv[1]), game, macOS, @"file", @"accum_volumetric_sun_normal.ps", @"user-legacy-sun");
++        writeFile([overrides stringByAppendingPathComponent:@"accum_volumetric_sun_normal.ps"], @"user-sun");
++        runProbeWithExpected(@(argv[1]), game, macOS, @"file", @"accum_volumetric_sun_normal.ps", @"user-sun");
++
++        writeFile([defaults stringByAppendingPathComponent:@"case/Exact.h"], @"exact");
++        BOOL caseSensitive = ![fm fileExistsAtPath:[defaults stringByAppendingPathComponent:@"case/exact.h"]];
++        if (caseSensitive)
++        {
++            writeFile([defaults stringByAppendingPathComponent:@"case/exact.h"], @"lower");
++            runProbeWithExpected(@(argv[1]), game, macOS, @"file", @"case/Exact.h", @"exact");
++            runProbeWithExpected(@(argv[1]), game, macOS, @"file", @"case/EXACT.h", @"lower");
++        }
++        else
++            printf("Case-conflict test requires a case-sensitive filesystem.\n");
++
++        NSString* outside = [root stringByAppendingPathComponent:@"outside"];
++        writeFile([outside stringByAppendingPathComponent:@"secret.h"], @"outside");
++        linkFile([defaults stringByAppendingPathComponent:@"escape.h"],
++            [outside stringByAppendingPathComponent:@"secret.h"]);
++        linkFile([defaults stringByAppendingPathComponent:@"escape-dir"], outside);
++        linkFile([defaults stringByAppendingPathComponent:@"inside.h"], @"nested/v_tl.h");
++        runProbeWithExpected(@(argv[1]), game, macOS, @"file", @"escape.h", @"MISSING");
++        runProbeWithExpected(@(argv[1]), game, macOS, @"file", @"escape-dir/secret.h", @"MISSING");
++        runProbeWithExpected(@(argv[1]), game, macOS, @"file", @"inside.h", @"app-deep");
++        NSString* linkedApp = [root stringByAppendingPathComponent:@"Linked.app/Contents"];
++        NSString* linkedMacOS = [linkedApp stringByAppendingPathComponent:@"MacOS"];
++        check([fm createDirectoryAtPath:linkedMacOS withIntermediateDirectories:YES attributes:nil error:&error],
++            error.description);
++        check([fm createDirectoryAtPath:[linkedApp stringByAppendingPathComponent:@"Resources"]
++            withIntermediateDirectories:YES attributes:nil error:&error], error.description);
++        writeFile([outside stringByAppendingPathComponent:@"gl/skin.h"], @"outside-skin");
++        linkFile([linkedApp stringByAppendingPathComponent:@"Resources/shaders"], outside);
++        runProbe(@(argv[1]), game, linkedMacOS, @"readiness", @"empty");
++        runProbe(bundledProbe, game, @"auto", @"overlay", @"none");
++        runProbe(bundledSourceProbe, game, @"auto", @"source", @"none");
++        writeFile([overrides stringByAppendingPathComponent:@"shader_b.vs"], @"user-b");
++        runProbe(@(argv[1]), game, macOS, @"overlay", @"one");
++        writeFile([defaults stringByAppendingPathComponent:@"blocked.h"], @"app-safe");
++        linkFile([overrides stringByAppendingPathComponent:@"blocked.h"],
++            [outside stringByAppendingPathComponent:@"secret.h"]);
++        runProbeWithExpected(@(argv[1]), game, macOS, @"file", @"blocked.h", @"MISSING");
++        writeFile([defaults stringByAppendingPathComponent:@"priority/TL.h"], @"app-exact");
++        writeFile([overrides stringByAppendingPathComponent:@"priority/tl.h"], @"user-lower");
++        runProbeWithExpected(@(argv[1]), game, macOS, @"file", @"priority/TL.h", @"user-lower");
++        writeFile([overrides stringByAppendingPathComponent:@"shader_a.vs"], @"user-a");
++        writeFile([overrides stringByAppendingPathComponent:@"nested/include.h"],
++            @"user-include\n#include \"nested\\v_TL.h\"\nend");
++        writeFile([overrides stringByAppendingPathComponent:@"nested/v_tl.h"], @"user-deep");
++        writeFile([overrides stringByAppendingPathComponent:@".s"], @"user-global");
++        writeFile([overrides stringByAppendingPathComponent:@"Alpha.s"], @"user-alpha");
++        writeFile([overrides stringByAppendingPathComponent:@"custom.s"], @"user-custom");
++        linkFile([overrides stringByAppendingPathComponent:@"escape.s"],
++            [outside stringByAppendingPathComponent:@"secret.h"]);
++        runProbe(@(argv[1]), game, macOS, @"overlay", @"multiple");
++        runProbe(@(argv[3]), game, macOS, @"source", @"multiple");
++        runProbe(bundledProbe, game, @"auto", @"overlay", @"multiple");
++        runProbe(bundledSourceProbe, game, @"auto", @"source", @"multiple");
++        runProbe(@(argv[1]), game, macOS, @"legacy", @"multiple");
++        runProbe(@(argv[3]), game, macOS, @"legacy", @"multiple");
++
++        writeFile([overrides stringByAppendingPathComponent:@".s"], @"user_global = 7");
++        writeFile([overrides stringByAppendingPathComponent:@"Alpha.s"],
++            @"function value() return 20 end\nfunction normal() return BeTa.value() + ALPHA.value() end");
++        writeFile([defaults stringByAppendingPathComponent:@"beta.s"],
++            @"function value() return 22 end\nfunction normal() return value() end");
++        writeFile([overrides stringByAppendingPathComponent:@"custom.s"],
++            @"at_load = BeTa.value()\nfunction nested() return GROUP.CHILD.value() end");
++        writeFile([defaults stringByAppendingPathComponent:@"group.child.s"], @"function value() return 5 end");
++        NSTask* luaTask = [NSTask new];
++        luaTask.executableURL = [NSURL fileURLWithPath:@(argv[4])];
++        luaTask.currentDirectoryURL = [NSURL fileURLWithPath:game];
++        luaTask.arguments = @[macOS, @"-release_shader_overlay"];
++        check([luaTask launchAndReturnError:&error], error.description);
++        [luaTask waitUntilExit];
++        check(luaTask.terminationStatus == 0, @"Lua shader namespace probe failed");
++        NSTask* strictLuaTask = [NSTask new];
++        strictLuaTask.executableURL = [NSURL fileURLWithPath:@(argv[4])];
++        strictLuaTask.currentDirectoryURL = [NSURL fileURLWithPath:game];
++        strictLuaTask.arguments = @[macOS, @"-release_shader_overlay", @"-_g"];
++        check([strictLuaTask launchAndReturnError:&error], error.description);
++        [strictLuaTask waitUntilExit];
++        check(strictLuaTask.terminationStatus == 0, @"Strict Lua shader namespace probe failed");
++
++        NSTask* referenceTask = [NSTask new];
++        referenceTask.executableURL = [NSURL fileURLWithPath:@(argv[3])];
++        referenceTask.currentDirectoryURL = [NSURL fileURLWithPath:game];
++        referenceTask.arguments = @[@"reference", macOS, @"sources", @(argv[5]), @"-release_shader_overlay"];
++        check([referenceTask launchAndReturnError:&error], error.description);
++        [referenceTask waitUntilExit];
++        check(referenceTask.terminationStatus == 0, @"Source shader reference probe failed");
++
++        check([fm removeItemAtPath:root error:&error], error.description);
++        printf("Shader resource tests passed.\n");
++        return 0;
++    }
++}

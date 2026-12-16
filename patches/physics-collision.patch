@@ -1,0 +1,1013 @@
+diff --git a/src/xrPhysics/IActivationShape.cpp b/src/xrPhysics/IActivationShape.cpp
+index 7c555075e12e1d3fd465bb7f17f8dc6aeb83578a..413668397f1732d5bb6151f6b990d1c9ffd053f1 100644
+--- a/src/xrPhysics/IActivationShape.cpp
++++ b/src/xrPhysics/IActivationShape.cpp
+@@ -24,7 +24,7 @@ void ActivateShapePhysShellHolder(
+     IPhysicsShellHolder* obj, const Fmatrix& in_xform, const Fvector& in_size, Fvector& in_pos, Fvector& out_pos)
+ {
+     CPHActivationShape activation_shape;
+-    activation_shape.Create(in_pos, in_size, obj);
++    activation_shape.Create(in_pos, in_size, obj, CPHActivationShape::etBox, CPHActivationShape::flStaticEnvironment);
+     activation_shape.set_rotation(in_xform);
+     if (obj->ObjectPPhysicsShell())
+     {
+diff --git a/src/xrPhysics/PHActivationShape.cpp b/src/xrPhysics/PHActivationShape.cpp
+index 8f6d4f7941374207fac471185f52111670cd3d31..2090e3beef0b1c18aad57d8ed301d47142272cf1 100644
+--- a/src/xrPhysics/PHActivationShape.cpp
++++ b/src/xrPhysics/PHActivationShape.cpp
+@@ -124,6 +124,9 @@ static void ActivateTestDepthCallback(
+ 
+ void StaticEnvironment(bool& do_colide, bool bo1, dContact& c, SGameMtl* material_1, SGameMtl* material_2)
+ {
++    if (!do_colide || material_1->Flags.test(SGameMtl::flPassable) || material_2->Flags.test(SGameMtl::flPassable))
++        return;
++
+     dJointID contact_joint = dJointCreateContact(nullptr, ContactGroup, &c);
+ 
+     if (bo1)
+diff --git a/src/xrPhysics/PHCharacter.h b/src/xrPhysics/PHCharacter.h
+index 651bb83cd115bb44e5c0392339ce742883b89701..de266ff622c4745d6313a8cabbca797eecb8ad3c 100644
+--- a/src/xrPhysics/PHCharacter.h
++++ b/src/xrPhysics/PHCharacter.h
+@@ -120,6 +120,7 @@ public:
+     virtual EEnvironment CheckInvironment() = 0;
+     virtual bool ContactWas() = 0;
+     virtual void GroundNormal(Fvector& norm) = 0;
++    virtual bool GetGroundContact(Fvector& position, Fvector& normal) const = 0;
+     virtual void Create(dVector3 /**sizes**/) = 0;
+     virtual void Destroy(void) = 0;
+     virtual void SetBox(const dVector3& sizes) = 0;
+diff --git a/src/xrPhysics/PHElement.cpp b/src/xrPhysics/PHElement.cpp
+index 4aac82a7aad6a826422f91e8cd45c96b67a3cb51..20054c7124acf6351d6e1648ede971a9c642db97 100644
+--- a/src/xrPhysics/PHElement.cpp
++++ b/src/xrPhysics/PHElement.cpp
+@@ -29,6 +29,37 @@
+ #include "PHElementInline.h"
+ extern CPHWorld* ph_world;
+ 
++#ifdef DEBUG
++static void log_out_of_bounds_body(
++    LPCSTR phase, IPhysicsShellHolder* object, dBodyID body, bool fixed, const Fvector& visual_position)
++{
++    const dReal* position = dBodyGetPosition(body);
++    const dReal* linear = dBodyGetLinearVel(body);
++    const dReal* angular = dBodyGetAngularVel(body);
++    const dReal* force = dBodyGetForce(body);
++    const dReal* torque = dBodyGetTorque(body);
++    const int joint_count = dBodyGetNumJoints(body);
++    int contacts = 0;
++    for (int i = 0; i < joint_count; ++i)
++        if (dJointGetType(dBodyGetJoint(body, i)) == dJointTypeContact)
++            ++contacts;
++
++    Msg("[PH_POSITION_DIAG] phase=%s object=%s section=%s visual=%s id=%u body=%p fixed=%d enabled=%d "
++        "world_frozen=%d joints=%d contacts=%d",
++        phase, object && object->ObjectName() ? object->ObjectName() : "<null>",
++        object && object->ObjectNameSect() ? object->ObjectNameSect() : "<null>",
++        object && object->ObjectNameVisual() ? object->ObjectNameVisual() : "<null>",
++        object ? static_cast<unsigned int>(object->ObjectID()) : 0xffffu, static_cast<void*>(body),
++        fixed, dBodyIsEnabled(body), ph_world->IsFreezed(), joint_count, contacts);
++    Msg("[PH_POSITION_DIAG] body_position=(%a,%a,%a) visual_position=(%a,%a,%a) "
++        "linear=(%a,%a,%a) angular=(%a,%a,%a)",
++        position[0], position[1], position[2], visual_position.x, visual_position.y, visual_position.z,
++        linear[0], linear[1], linear[2], angular[0], angular[1], angular[2]);
++    Msg("[PH_POSITION_DIAG] force=(%a,%a,%a) torque=(%a,%a,%a)",
++        force[0], force[1], force[2], torque[0], torque[1], torque[2]);
++}
++#endif
++
+ /////////////////////////////////////////////////////////////////////////////////////////////////////////
+ //////Implementation for CPhysicsElement
+ CPHElement::CPHElement() // aux
+@@ -212,6 +243,23 @@ void CPHElement::SetTransform(const Fmatrix& m0, motion_history_state history_st
+     dMatrix3 R;
+     PHDynamicData::FMX33toDMX(m33, R);
+     dBodySetRotation(m_body, R);
++
++    {
++        const dReal* q = dBodyGetQuaternion(m_body);
++        if (!dQ_valid(q))
++        {
++            Msg("[QUAT SET DEBUG] SetTransform object=%s visual=%s",
++                PhysicsRefObject()->ObjectName(),
++                PhysicsRefObject()->ObjectNameVisual());
++            Msg("[QUAT SET DEBUG] q=%a %a %a %a",
++                (double)q[0], (double)q[1], (double)q[2], (double)q[3]);
++            Msg("[QUAT SET DEBUG] R=%a %a %a %a %a %a %a %a %a",
++                (double)R[0], (double)R[1], (double)R[2],
++                (double)R[4], (double)R[5], (double)R[6],
++                (double)R[8], (double)R[9], (double)R[10]);
++        }
++    }
++
+     CPHDisablingFull::Reinit();
+ 
+     VERIFY2(dBodyGetPosition(m_body), "not valide safe position");
+@@ -274,6 +322,23 @@ void CPHElement::TransformPosition(const Fmatrix& form, motion_history_state his
+     dMatrix3 dBM;
+     PHDynamicData::FMXtoDMX(new_bm, dBM);
+     dBodySetRotation(m_body, dBM);
++
++    {
++        const dReal* q = dBodyGetQuaternion(m_body);
++        if (!dQ_valid(q))
++        {
++            Msg("[QUAT SET DEBUG] TransformPosition object=%s visual=%s",
++                PhysicsRefObject()->ObjectName(),
++                PhysicsRefObject()->ObjectNameVisual());
++            Msg("[QUAT SET DEBUG] q=%a %a %a %a",
++                (double)q[0], (double)q[1], (double)q[2], (double)q[3]);
++            Msg("[QUAT SET DEBUG] R=%a %a %a %a %a %a %a %a %a",
++                (double)dBM[0], (double)dBM[1], (double)dBM[2],
++                (double)dBM[4], (double)dBM[5], (double)dBM[6],
++                (double)dBM[8], (double)dBM[9], (double)dBM[10]);
++        }
++    }
++
+     VERIFY_BOUNDARIES2(new_bm.c, phBoundaries, PhysicsRefObject(), "TransformPosition dest pos");
+     dBodySetPosition(m_body, new_bm.c.x, new_bm.c.y, new_bm.c.z);
+     CPHDisablingFull::Reinit();
+@@ -374,6 +439,13 @@ void CPHElement::PhTune(dReal step)
+     CPHContactBodyEffector* contact_effector = (CPHContactBodyEffector*)dBodyGetData(m_body);
+     if (contact_effector)
+         contact_effector->Apply();
++#ifdef DEBUG
++    if (!valid_pos(cast_fv(dBodyGetPosition(m_body)), phBoundaries))
++    {
++        log_out_of_bounds_body("PhTune", PhysicsRefObject(), m_body, isFixed(), mXFORM.c);
++        FlushLog();
++    }
++#endif
+     VERIFY_BOUNDARIES2(cast_fv(dBodyGetPosition(m_body)), phBoundaries, PhysicsRefObject(), "PhTune body position");
+ }
+ void CPHElement::PhDataUpdate(dReal step)
+@@ -381,6 +453,13 @@ void CPHElement::PhDataUpdate(dReal step)
+     if (!isActive())
+         return;
+ 
++#ifdef DEBUG
++    if (!valid_pos(cast_fv(dBodyGetPosition(m_body)), phBoundaries))
++    {
++        log_out_of_bounds_body("PhDataUpdate after island step", PhysicsRefObject(), m_body, isFixed(), mXFORM.c);
++        FlushLog();
++    }
++#endif
+     if (isFixed())
+     {
+         dBodySetLinearVel(m_body,0,0,0);
+@@ -406,12 +485,97 @@ void CPHElement::PhDataUpdate(dReal step)
+         return;
+ 
+     //////////////////////////////////base pointers/////////////////////////////////////////////////
++    auto sanitize_subnormal_velocity = [this](bool angular)
++    {
++        const dReal* velocity = angular ? dBodyGetAngularVel(m_body) : dBodyGetLinearVel(m_body);
++        dReal components[3] = {velocity[0], velocity[1], velocity[2]};
++        bool corrected = false;
++
++        for (dReal& component : components)
++        {
++            if (std::fpclassify(component) == FP_SUBNORMAL)
++            {
++                component = 0.f;
++                corrected = true;
++            }
++        }
++
++        if (corrected)
++        {
++            if (angular)
++                dBodySetAngularVel(m_body, components[0], components[1], components[2]);
++            else
++                dBodySetLinearVel(m_body, components[0], components[1], components[2]);
++        }
++    };
++
++    sanitize_subnormal_velocity(false);
++    sanitize_subnormal_velocity(true);
+     const dReal* linear_velocity = dBodyGetLinearVel(m_body);
+     const dReal* angular_velocity = dBodyGetAngularVel(m_body);
+ 
+     /////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+     ///////////////scale velocity///////////////////////////////////////////////////////////////////////////////////////
+     /////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
++    if (!dV_valid(linear_velocity))
++    {
++        const dReal* position = dBodyGetPosition(m_body);
++        const dReal* angular_velocity_at_failure = dBodyGetAngularVel(m_body);
++        const dReal* force = dBodyGetForce(m_body);
++        const dReal* torque = dBodyGetTorque(m_body);
++        IPhysicsShellHolder* object = PhysicsRefObject();
++        const char* object_name = object && object->ObjectName() ? object->ObjectName() : "<null>";
++        const char* object_visual = object && object->ObjectNameVisual() ? object->ObjectNameVisual() : "<null>";
++        const char* object_section = object && object->ObjectNameSect() ? object->ObjectNameSect() : "<null>";
++        const bool fixed = isFixed();
++        const bool has_kinematics = m_shell && m_shell->PKinematics();
++        const int joint_count = dBodyGetNumJoints(m_body);
++        int contact_joint_count = 0;
++
++        for (int i = 0; i < joint_count; ++i)
++        {
++            if (dJointGetType(dBodyGetJoint(m_body, i)) == dJointTypeContact)
++                ++contact_joint_count;
++        }
++
++        Msg("[PH INVALID LINEAR] object=%s id=%u visual=%s section=%s body=%p shell=%p",
++            object_name,
++            object ? static_cast<unsigned int>(object->ObjectID()) : 0xffffu,
++            object_visual,
++            object_section,
++            static_cast<void*>(m_body),
++            static_cast<void*>(m_shell));
++        Msg("[PH INVALID LINEAR] position=(%a,%a,%a) linear_velocity=(%a,%a,%a) fpclassify=(%d,%d,%d)",
++            static_cast<double>(position[0]),
++            static_cast<double>(position[1]),
++            static_cast<double>(position[2]),
++            static_cast<double>(linear_velocity[0]),
++            static_cast<double>(linear_velocity[1]),
++            static_cast<double>(linear_velocity[2]),
++            std::fpclassify(linear_velocity[0]),
++            std::fpclassify(linear_velocity[1]),
++            std::fpclassify(linear_velocity[2]));
++        Msg("[PH INVALID LINEAR] angular_velocity=(%a,%a,%a) force=(%a,%a,%a) torque=(%a,%a,%a)",
++            static_cast<double>(angular_velocity_at_failure[0]),
++            static_cast<double>(angular_velocity_at_failure[1]),
++            static_cast<double>(angular_velocity_at_failure[2]),
++            static_cast<double>(force[0]),
++            static_cast<double>(force[1]),
++            static_cast<double>(force[2]),
++            static_cast<double>(torque[0]),
++            static_cast<double>(torque[1]),
++            static_cast<double>(torque[2]));
++        Msg("[PH INVALID LINEAR] mode=%s enabled=%d animated=%d skeletal_shell=%d bone_id=%u elements=%u",
++            fixed ? "fixed" : "dynamic",
++            dBodyIsEnabled(m_body),
++            m_flags.test(flAnimated),
++            has_kinematics,
++            static_cast<unsigned int>(m_SelfID),
++            m_shell ? static_cast<unsigned int>(m_shell->get_ElementsNumber()) : 0u);
++        Msg("[PH INVALID LINEAR] preceding_step=post-ODE-step attached_joints=%d contact_joints=%d",
++            joint_count,
++            contact_joint_count);
++    }
+     VERIFY(dV_valid(linear_velocity));
+ #ifdef DEBUG
+     if (!dV_valid(angular_velocity))
+@@ -439,6 +603,10 @@ void CPHElement::PhDataUpdate(dReal step)
+         m_body, linear_velocity[0] / m_l_scale, linear_velocity[1] / m_l_scale, linear_velocity[2] / m_l_scale);
+     dBodySetAngularVel(
+         m_body, angular_velocity[0] / m_w_scale, angular_velocity[1] / m_w_scale, angular_velocity[2] / m_w_scale);
++    sanitize_subnormal_velocity(false);
++    sanitize_subnormal_velocity(true);
++    linear_velocity = dBodyGetLinearVel(m_body);
++    angular_velocity = dBodyGetAngularVel(m_body);
+ 
+     ///////////////////scale changes values directly so get base values after it/////////////////////////
+     /////////////////////////////base values////////////////////////////////////////////////////////////
+@@ -460,6 +628,10 @@ void CPHElement::PhDataUpdate(dReal step)
+     if (linear_velocity_mag > m_l_limit)
+     {
+         CutVelocity(m_l_limit, m_w_limit);
++        sanitize_subnormal_velocity(false);
++        sanitize_subnormal_velocity(true);
++        linear_velocity = dBodyGetLinearVel(m_body);
++        angular_velocity = dBodyGetAngularVel(m_body);
+         VERIFY_BOUNDARIES2(
+             cast_fv(dBodyGetPosition(m_body)), phBoundaries, PhysicsRefObject(), "PhDataUpdate end, body position");
+         linear_velocity_smag = dDOT(linear_velocity, linear_velocity);
+@@ -476,6 +648,10 @@ void CPHElement::PhDataUpdate(dReal step)
+     if (angular_velocity_mag > m_w_limit)
+     {
+         CutVelocity(m_l_limit, m_w_limit);
++        sanitize_subnormal_velocity(false);
++        sanitize_subnormal_velocity(true);
++        linear_velocity = dBodyGetLinearVel(m_body);
++        angular_velocity = dBodyGetAngularVel(m_body);
+         angular_velocity_smag = dDOT(angular_velocity, angular_velocity);
+         angular_velocity_mag = _sqrt(angular_velocity_smag);
+         linear_velocity_smag = dDOT(linear_velocity, linear_velocity);
+@@ -485,7 +661,43 @@ void CPHElement::PhDataUpdate(dReal step)
+     ////////////////secure
+     /// rotation////////////////////////////////////////////////////////////////////////////////////////
+     {
+-        VERIFY(dQ_valid(dBodyGetQuaternion(m_body)));
++        const dReal* q = dBodyGetQuaternion(m_body);
++
++        if (!dQ_valid(q))
++        {
++            IPhysicsShellHolder* ph = PhysicsRefObject();
++
++            Msg("========== INVALID PHYSICS QUATERNION ==========");
++            Msg("[PH QUAT] body: %p", static_cast<void*>(m_body));
++            Msg("[PH QUAT] q: %a %a %a %a",
++                static_cast<double>(q[0]),
++                static_cast<double>(q[1]),
++                static_cast<double>(q[2]),
++                static_cast<double>(q[3]));
++
++            const dReal* pos = dBodyGetPosition(m_body);
++            Msg("[PH QUAT] position: %a %a %a",
++                static_cast<double>(pos[0]),
++                static_cast<double>(pos[1]),
++                static_cast<double>(pos[2]));
++
++            Msg("[PH QUAT] classes: %d %d %d %d",
++                std::fpclassify(q[0]),
++                std::fpclassify(q[1]),
++                std::fpclassify(q[2]),
++                std::fpclassify(q[3]));
++
++            if (ph)
++            {
++                Msg("[PH QUAT] object: %s", ph->ObjectName());
++                Msg("[PH QUAT] visual: %s", ph->ObjectNameVisual());
++                Msg("[PH QUAT] section: %s", ph->ObjectNameSect());
++            }
++
++            Msg("===============================================");
++        }
++
++        VERIFY(dQ_valid(q));
+     }
+ 
+     ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+@@ -498,7 +710,24 @@ void CPHElement::PhDataUpdate(dReal step)
+     /////////////////position
+     /// update///////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+     ///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+-    VERIFY(dBodyStateValide(m_body));
++    const dReal* rotation = dBodyGetRotation(m_body);
++    const int rotation_indices[] = {0, 1, 2, 4, 5, 6, 8, 9, 10};
++    bool rotation_matrix_valid = true;
++    for (const int index : rotation_indices)
++    {
++        const int classification = std::fpclassify(rotation[index]);
++        if (classification == FP_NAN || classification == FP_INFINITE)
++            rotation_matrix_valid = false;
++    }
++
++    const bool body_state_valid =
++        rotation_matrix_valid &&
++        dV_valid(dBodyGetPosition(m_body)) &&
++        dV_valid(dBodyGetLinearVel(m_body)) &&
++        dV_valid(dBodyGetAngularVel(m_body)) &&
++        dV_valid(dBodyGetTorque(m_body)) &&
++        dV_valid(dBodyGetForce(m_body));
++    VERIFY2(body_state_valid, "invalid body state in PhDataUpdate");
+     VERIFY2(dV_valid(dBodyGetPosition(m_body)), "invalid body position");
+     VERIFY2(dV_valid(dBodyGetQuaternion(m_body)), "invalid body rotation");
+     /*
+@@ -549,6 +778,23 @@ void CPHElement::Disable()
+     //	return;
+     if (!isActive() || !dBodyIsEnabled(m_body))
+         return;
++    if (!dBodyStateValide(m_body))
++    {
++        IPhysicsShellHolder* object = PhysicsRefObject();
++        const char* object_name = object && object->ObjectName() ? object->ObjectName() : "<null>";
++        const char* object_visual = object && object->ObjectNameVisual() ? object->ObjectNameVisual() : "<null>";
++        const char* object_section = object && object->ObjectNameSect() ? object->ObjectNameSect() : "<null>";
++        fprintf(stderr,
++            "[PH_RESET_ROTATIONS_DIAG] disable object=%s id=%u visual=%s section=%s body=%p shell=%p element_id=%u\n",
++            object_name,
++            object ? static_cast<unsigned int>(object->ObjectID()) : 0xffffu,
++            object_visual,
++            object_section,
++            static_cast<void*>(m_body),
++            static_cast<void*>(m_shell),
++            static_cast<unsigned int>(m_SelfID));
++        fflush(stderr);
++    }
+     FillInterpolation();
+ 
+     dBodyDisable(m_body);
+@@ -1120,9 +1366,54 @@ void CPHElement::applyForce(float x, float y, float z) // called anywhere ph sta
+     if (!dBodyIsEnabled(m_body))
+         dBodyEnable(m_body);
+     m_shell->EnableObject(0);
++    const bool body_valid_before_apply = dBodyStateValide(m_body);
+     dBodyAddForce(m_body, x, y, z);
+     BodyCutForce(m_body, m_l_limit, m_w_limit);
+-    VERIFY(dBodyStateValide(m_body));
++
++    const dReal* rotation = dBodyGetRotation(m_body);
++    const dReal* position = dBodyGetPosition(m_body);
++    const dReal* linear_velocity = dBodyGetLinearVel(m_body);
++    const dReal* angular_velocity = dBodyGetAngularVel(m_body);
++    const dReal* torque = dBodyGetTorque(m_body);
++    const dReal* force = dBodyGetForce(m_body);
++    const bool rotation_valid = dM_valid(rotation);
++    const bool position_valid = dV_valid(position);
++    const bool linear_velocity_valid = dV_valid(linear_velocity);
++    const bool angular_velocity_valid = dV_valid(angular_velocity);
++    const bool torque_valid = dV_valid(torque);
++    const bool force_valid = dV_valid(force);
++    const bool body_valid_after_apply = dBodyStateValide(m_body);
++
++    if (!body_valid_after_apply)
++    {
++        Msg("[PH BODY INVALID] body=%p shell=%p force_input=(%g,%g,%g) mass=%g limits=(%g,%g) before=%d",
++            static_cast<void*>(m_body), static_cast<void*>(m_shell), static_cast<double>(x), static_cast<double>(y),
++            static_cast<double>(z), static_cast<double>(m_mass.mass), static_cast<double>(m_l_limit),
++            static_cast<double>(m_w_limit), body_valid_before_apply);
++        Msg("[PH BODY INVALID] fields: rotation=%d position=%d linear_velocity=%d angular_velocity=%d torque=%d force=%d",
++            rotation_valid, position_valid, linear_velocity_valid, angular_velocity_valid, torque_valid, force_valid);
++        Msg("[PH BODY INVALID] position=(%g,%g,%g) linear_velocity=(%g,%g,%g) angular_velocity=(%g,%g,%g)",
++            static_cast<double>(position[0]), static_cast<double>(position[1]), static_cast<double>(position[2]),
++            static_cast<double>(linear_velocity[0]), static_cast<double>(linear_velocity[1]),
++            static_cast<double>(linear_velocity[2]), static_cast<double>(angular_velocity[0]),
++            static_cast<double>(angular_velocity[1]), static_cast<double>(angular_velocity[2]));
++        Msg("[PH BODY INVALID] rotation=(%g,%g,%g,%g,%g,%g,%g,%g,%g) torque=(%g,%g,%g) force=(%g,%g,%g)",
++            static_cast<double>(rotation[0]), static_cast<double>(rotation[1]), static_cast<double>(rotation[2]),
++            static_cast<double>(rotation[4]), static_cast<double>(rotation[5]), static_cast<double>(rotation[6]),
++            static_cast<double>(rotation[8]), static_cast<double>(rotation[9]), static_cast<double>(rotation[10]),
++            static_cast<double>(torque[0]), static_cast<double>(torque[1]), static_cast<double>(torque[2]),
++            static_cast<double>(force[0]), static_cast<double>(force[1]), static_cast<double>(force[2]));
++
++        if (IPhysicsShellHolder* object = PhysicsRefObject())
++        {
++            Msg("[PH BODY INVALID] object=%s visual=%s section=%s",
++                object->ObjectName() ? object->ObjectName() : "<null>",
++                object->ObjectNameVisual() ? object->ObjectNameVisual() : "<null>",
++                object->ObjectNameSect() ? object->ObjectNameSect() : "<null>");
++        }
++    }
++
++    VERIFY(body_valid_after_apply);
+ }
+ 
+ void CPHElement::applyImpulse(const Fvector& dir, float val) // aux
+@@ -1536,6 +1827,11 @@ void CPHElement::CutVelocity(float l_limit, float a_limit)
+ 
+     if (blimitl || blimita)
+     {
++#ifdef DEBUG
++        const Fvector position_before = cast_fv(dBodyGetPosition(m_body));
++        const Fvector linear_before = cast_fv(dBodyGetLinearVel(m_body));
++        const Fvector angular_before = cast_fv(dBodyGetAngularVel(m_body));
++#endif
+         dVectorSub(diffl, limitedl, dBodyGetLinearVel(m_body));
+         dVectorSub(diffa, limiteda, dBodyGetAngularVel(m_body));
+         dBodySetLinearVel(m_body, diffl[0], diffl[1], diffl[2]);
+@@ -1543,6 +1839,18 @@ void CPHElement::CutVelocity(float l_limit, float a_limit)
+         dxStepBody(m_body, fixed_step);
+         dBodySetLinearVel(m_body, limitedl[0], limitedl[1], limitedl[2]);
+         dBodySetAngularVel(m_body, limiteda[0], limiteda[1], limiteda[2]);
++#ifdef DEBUG
++        if (!valid_pos(cast_fv(dBodyGetPosition(m_body)), phBoundaries))
++        {
++            log_out_of_bounds_body("CutVelocity after dxStepBody", PhysicsRefObject(), m_body, isFixed(), mXFORM.c);
++            Msg("[PH_POSITION_DIAG] before=(%a,%a,%a) linear_before=(%a,%a,%a) angular_before=(%a,%a,%a) "
++                "linear_limit=%a angular_limit=%a fixed_step=%a",
++                position_before.x, position_before.y, position_before.z,
++                linear_before.x, linear_before.y, linear_before.z,
++                angular_before.x, angular_before.y, angular_before.z, l_limit, a_limit, fixed_step);
++            FlushLog();
++        }
++#endif
+     }
+ }
+ void CPHElement::ClearDestroyInfo() { xr_delete(m_fratures_holder); }
+diff --git a/src/xrPhysics/PHInterpolation.cpp b/src/xrPhysics/PHInterpolation.cpp
+index 977306e4fc0dba7ae9914bedbe2a5cecc0a113f7..0284465a4cf162b22d13b35554939ba3e7caa853 100644
+--- a/src/xrPhysics/PHInterpolation.cpp
++++ b/src/xrPhysics/PHInterpolation.cpp
+@@ -1,25 +1,29 @@
++
+ #include "StdAfx.h"
+ #include "PHInterpolation.h"
+ #include "PHDynamicData.h"
+ #include "Physics.h"
+ #include "MathUtils.h"
+ #include "ph_valid_ode.h"
+-
++#include <cmath>
++#include <cstdio>
+ extern CPHWorld* ph_world;
+ 
+ CPHInterpolation::CPHInterpolation()
+ {
+     m_body = NULL;
+ 
+-    //	fTimeDelta=0.f;
++    // fTimeDelta=0.f;
+ }
+ 
+ void CPHInterpolation::SetBody(dBodyID body)
+ {
+     if (!body)
+         return;
++
+     m_body = body;
+     qPositions.fill_in(*((Fvector*)dBodyGetPosition(m_body)));
++
+     const dReal* dQ = dBodyGetQuaternion(m_body);
+     Fquaternion fQ;
+     fQ.set(-dQ[0], dQ[1], dQ[2], dQ[3]);
+@@ -29,14 +33,16 @@ void CPHInterpolation::SetBody(dBodyID body)
+ void CPHInterpolation::UpdatePositions()
+ {
+     VERIFY(m_body);
+-    /// VERIFY2(dV_valid(dBodyGetPosition(m_body)),"invalid body position in update interpolation");
++    /// VERIFY2(dV_valid(dBodyGetPosition(m_body)), "invalid body position in update interpolation");
++
+     qPositions.push_back(*((Fvector*)dBodyGetPosition(m_body)));
+ }
+ 
+ void CPHInterpolation::UpdateRotations()
+ {
+     VERIFY(m_body);
+-    // VERIFY2(dM_valid(dBodyGetRotation(m_body)),"invalid body rotation in update interpolation");
++    // VERIFY2(dM_valid(dBodyGetRotation(m_body)), "invalid body rotation in update interpolation");
++
+     const dReal* dQ = dBodyGetQuaternion(m_body);
+     Fquaternion fQ;
+     fQ.set(-dQ[0], dQ[1], dQ[2], dQ[3]);
+@@ -45,33 +51,234 @@ void CPHInterpolation::UpdateRotations()
+ 
+ void CPHInterpolation::InterpolatePosition(Fvector& pos)
+ {
+-    // if(!b_udating_positions)
++    // if (!b_udating_positions)
+     pos.lerp(qPositions[0], qPositions[1], ph_world->m_frame_time / fixed_step);
+     // else
+-    // pos.lerp(*bkp_pos,bk_pos,ph_world->FrameTime(b_frame_mark)/fixed_step);
++    // pos.lerp(*bkp_pos, bk_pos, ph_world->FrameTime(b_frame_mark) / fixed_step);
+ }
+ 
+ void CPHInterpolation::InterpolateRotation(Fmatrix& rot)
+ {
+     Fquaternion q;
+     float t = ph_world->m_frame_time / fixed_step;
++
+     VERIFY(t >= 0.f && t <= 1.f);
+-    // if(!b_udating_rotations)
++
++    // if (!b_udating_rotations)
+     q.slerp(qRotations[0], qRotations[1], t);
+-    //	else
+-    // q.slerp(*bkp_quat,bk_quat,t);
++    // else
++    // q.slerp(*bkp_quat, *bk_quat, t);
++
+     rot.rotation(q);
+ }
+ 
++
++
+ void CPHInterpolation::ResetPositions()
+ {
+-    VERIFY2(dBodyStateValide(m_body), "Invalid body state");
+-    qPositions.fill_in(*((Fvector*)dBodyGetPosition(m_body)));
++    VERIFY(m_body);
++
++    const dReal* rotation = dBodyGetRotation(m_body);
++    const dReal* position = dBodyGetPosition(m_body);
++    const dReal* linearVel = dBodyGetLinearVel(m_body);
++    const dReal* angularVel = dBodyGetAngularVel(m_body);
++
++    // Remove subnormal linear velocity values before interpolation reset.
++    if (std::fpclassify(linearVel[0]) == FP_SUBNORMAL ||
++        std::fpclassify(linearVel[1]) == FP_SUBNORMAL ||
++        std::fpclassify(linearVel[2]) == FP_SUBNORMAL)
++    {
++        dBodySetLinearVel(
++            m_body,
++            std::fpclassify(linearVel[0]) == FP_SUBNORMAL ? 0.f : linearVel[0],
++            std::fpclassify(linearVel[1]) == FP_SUBNORMAL ? 0.f : linearVel[1],
++            std::fpclassify(linearVel[2]) == FP_SUBNORMAL ? 0.f : linearVel[2]
++        );
++
++        linearVel = dBodyGetLinearVel(m_body);
++    }
++
++    // Remove subnormal angular velocity values before interpolation reset.
++    if (std::fpclassify(angularVel[0]) == FP_SUBNORMAL ||
++        std::fpclassify(angularVel[1]) == FP_SUBNORMAL ||
++        std::fpclassify(angularVel[2]) == FP_SUBNORMAL)
++    {
++        dBodySetAngularVel(
++            m_body,
++            std::fpclassify(angularVel[0]) == FP_SUBNORMAL ? 0.f : angularVel[0],
++            std::fpclassify(angularVel[1]) == FP_SUBNORMAL ? 0.f : angularVel[1],
++            std::fpclassify(angularVel[2]) == FP_SUBNORMAL ? 0.f : angularVel[2]
++        );
++
++        angularVel = dBodyGetAngularVel(m_body);
++    }
++    const dReal* torque = dBodyGetTorque(m_body);
++    const dReal* force = dBodyGetForce(m_body);
++
++    // Check rotation matrix, allowing subnormal values.
++    bool rotationValid = true;
++    const int rotationIndices[] = { 0, 1, 2, 4, 5, 6, 8, 9, 10 };
++
++    for (int i : rotationIndices)
++    {
++        const int cls = std::fpclassify(rotation[i]);
++
++        if (cls == FP_NAN || cls == FP_INFINITE)
++        {
++            fprintf(stderr,
++                "[PH DEBUG] INVALID ROTATION[%d]: %a, class=%d\n",
++                i, rotation[i], cls);
++            rotationValid = false;
++        }
++    }
++
++    const bool positionValid = dV_valid(position);
++    const bool linearVelValid = dV_valid(linearVel);
++    const bool angularVelValid = dV_valid(angularVel);
++    const bool torqueValid = dV_valid(torque);
++    const bool forceValid = dV_valid(force);
++
++    if (!positionValid)
++        fprintf(stderr, "[PH DEBUG] INVALID POSITION: %a %a %a\n",
++            position[0], position[1], position[2]);
++
++    if (!linearVelValid)
++        fprintf(stderr, "[PH DEBUG] INVALID LINEAR VELOCITY: %a %a %a\n",
++            linearVel[0], linearVel[1], linearVel[2]);
++
++    if (!angularVelValid)
++        fprintf(stderr, "[PH DEBUG] INVALID ANGULAR VELOCITY: %a %a %a\n",
++            angularVel[0], angularVel[1], angularVel[2]);
++
++    if (!torqueValid)
++        fprintf(stderr, "[PH DEBUG] INVALID TORQUE: %a %a %a\n",
++            torque[0], torque[1], torque[2]);
++
++    if (!forceValid)
++        fprintf(stderr, "[PH DEBUG] INVALID FORCE: %a %a %a\n",
++            force[0], force[1], force[2]);
++
++    const bool bodyValid =
++        rotationValid &&
++        positionValid &&
++        linearVelValid &&
++        angularVelValid &&
++        torqueValid &&
++        forceValid;
++
++    if (!bodyValid)
++    {
++        fprintf(stderr, "[PH DEBUG] BODY STATE IS INVALID\n");
++        fflush(stderr);
++    }
++
++    VERIFY2(bodyValid, "Invalid body state");
++
++    qPositions.fill_in(*((Fvector*)position));
+ }
+ 
++
+ void CPHInterpolation::ResetRotations()
+ {
+-    VERIFY2(dBodyStateValide(m_body), "Invalid body state");
++    const dReal* rotation = dBodyGetRotation(m_body);
++    const dReal* position = dBodyGetPosition(m_body);
++    const dReal* linear_velocity = dBodyGetLinearVel(m_body);
++    const dReal* angular_velocity = dBodyGetAngularVel(m_body);
++    const dReal* torque = dBodyGetTorque(m_body);
++    const dReal* force = dBodyGetForce(m_body);
++    const int rotation_indices[3][3] = {{0, 1, 2}, {4, 5, 6}, {8, 9, 10}};
++    bool rotation_matrix_valid = true;
++    for (const auto& row : rotation_indices)
++    {
++        for (const int index : row)
++        {
++            const int classification = std::fpclassify(rotation[index]);
++            if (classification == FP_NAN || classification == FP_INFINITE)
++                rotation_matrix_valid = false;
++        }
++    }
++
++    const bool body_state_valid =
++        rotation_matrix_valid &&
++        dV_valid(position) &&
++        dV_valid(linear_velocity) &&
++        dV_valid(angular_velocity) &&
++        dV_valid(torque) &&
++        dV_valid(force);
++    if (!body_state_valid)
++    {
++        const dReal* quaternion = dBodyGetQuaternion(m_body);
++        double matrix[3][3];
++
++        fprintf(stderr, "[PH_RESET_ROTATIONS_DIAG] invalid body=%p\n", static_cast<void*>(m_body));
++
++        for (int row = 0; row < 3; ++row)
++        {
++            for (int column = 0; column < 3; ++column)
++                matrix[row][column] = static_cast<double>(rotation[rotation_indices[row][column]]);
++
++            fprintf(stderr,
++                "[PH_RESET_ROTATIONS_DIAG] R%d=[%a(class=%d),%a(class=%d),%a(class=%d)]\n",
++                row,
++                matrix[row][0], std::fpclassify(rotation[rotation_indices[row][0]]),
++                matrix[row][1], std::fpclassify(rotation[rotation_indices[row][1]]),
++                matrix[row][2], std::fpclassify(rotation[rotation_indices[row][2]]));
++        }
++
++        const double determinant =
++            matrix[0][0] * (matrix[1][1] * matrix[2][2] - matrix[1][2] * matrix[2][1]) -
++            matrix[0][1] * (matrix[1][0] * matrix[2][2] - matrix[1][2] * matrix[2][0]) +
++            matrix[0][2] * (matrix[1][0] * matrix[2][1] - matrix[1][1] * matrix[2][0]);
++        double max_orthogonality_error = 0.0;
++        for (int row = 0; row < 3; ++row)
++        {
++            for (int column = 0; column < 3; ++column)
++            {
++                const double dot =
++                    matrix[0][row] * matrix[0][column] +
++                    matrix[1][row] * matrix[1][column] +
++                    matrix[2][row] * matrix[2][column];
++                const double error = std::fabs(dot - (row == column ? 1.0 : 0.0));
++                if (error > max_orthogonality_error)
++                    max_orthogonality_error = error;
++            }
++        }
++        fprintf(stderr,
++            "[PH_RESET_ROTATIONS_DIAG] determinant=%a max_orthogonality_error=%a\n",
++            determinant, max_orthogonality_error);
++
++        const auto log_vector = [](const char* name, const dReal* value)
++        {
++            fprintf(stderr,
++                "[PH_RESET_ROTATIONS_DIAG] %s=[%a,%a,%a] fpclassify=[%d,%d,%d]\n",
++                name,
++                static_cast<double>(value[0]),
++                static_cast<double>(value[1]),
++                static_cast<double>(value[2]),
++                std::fpclassify(value[0]),
++                std::fpclassify(value[1]),
++                std::fpclassify(value[2]));
++        };
++        log_vector("position", position);
++        log_vector("linear_velocity", linear_velocity);
++        log_vector("angular_velocity", angular_velocity);
++        log_vector("torque", torque);
++        log_vector("force", force);
++        fprintf(stderr,
++            "[PH_RESET_ROTATIONS_DIAG] quaternion=[%a,%a,%a,%a] fpclassify=[%d,%d,%d,%d]\n",
++            static_cast<double>(quaternion[0]),
++            static_cast<double>(quaternion[1]),
++            static_cast<double>(quaternion[2]),
++            static_cast<double>(quaternion[3]),
++            std::fpclassify(quaternion[0]),
++            std::fpclassify(quaternion[1]),
++            std::fpclassify(quaternion[2]),
++            std::fpclassify(quaternion[3]));
++        fflush(stderr);
++    }
++
++    VERIFY2(body_state_valid, "Invalid body state");
++
+     const dReal* dQ = dBodyGetQuaternion(m_body);
+     Fquaternion fQ;
+     fQ.set(-dQ[0], dQ[1], dQ[2], dQ[3]);
+@@ -82,6 +289,7 @@ void CPHInterpolation::GetRotation(Fquaternion& q, u16 num)
+ {
+     if (!m_body)
+         return;
++
+     q.set(qRotations[num]);
+ }
+ 
+@@ -89,12 +297,15 @@ void CPHInterpolation::GetPosition(Fvector& p, u16 num)
+ {
+     if (!m_body)
+         return;
++
+     p.set(qPositions[num]);
+ }
++
+ void CPHInterpolation::SetPosition(const Fvector& p, u16 num)
+ {
+     if (!m_body)
+         return;
++
+     qPositions[num].set(p);
+ }
+ 
+@@ -102,5 +313,6 @@ void CPHInterpolation::SetRotation(const Fquaternion& q, u16 num)
+ {
+     if (!m_body)
+         return;
++
+     qRotations[num] = q;
+ }
+diff --git a/src/xrPhysics/PHIsland.cpp b/src/xrPhysics/PHIsland.cpp
+index 01e7febd4c4804c3e149505dbd39754e8c3cbc24..73e859d11f61624a882ee5763859943a0b58007c 100644
+--- a/src/xrPhysics/PHIsland.cpp
++++ b/src/xrPhysics/PHIsland.cpp
+@@ -2,16 +2,50 @@
+ #include "PHIsland.h"
+ #include "Physics.h"
+ #include "ph_valid_ode.h"
++
++namespace
++{
++bool normalize_subnormal_velocity(const dReal* velocity, dReal* normalized)
++{
++    bool changed = false;
++    for (int i = 0; i < 3; ++i)
++    {
++        normalized[i] = velocity[i];
++        if (std::fpclassify(normalized[i]) == FP_SUBNORMAL)
++        {
++            normalized[i] = 0.f;
++            changed = true;
++        }
++    }
++    return changed;
++}
++}
++
+ void CPHIsland::Step(dReal step)
+ {
+     if (!m_flags.is_active())
+         return;
++
++    const auto normalize_subnormal_velocities = [this]()
++    {
++        for (dxBody* body = DWorld()->firstbody; body; body = (dxBody*)body->next)
++        {
++            dReal velocity[3];
++            if (normalize_subnormal_velocity(dBodyGetLinearVel(body), velocity))
++                dBodySetLinearVel(body, velocity[0], velocity[1], velocity[2]);
++            if (normalize_subnormal_velocity(dBodyGetAngularVel(body), velocity))
++                dBodySetAngularVel(body, velocity[0], velocity[1], velocity[2]);
++        }
++    };
++
++    normalize_subnormal_velocities();
+     // dWorldStepFast1	(DWorld(),	fixed_step,	phIterations/*+Random.randI(0,phIterationCycle)*/);
+     if (m_flags.is_exact_integration_prefeared() && nj < max_joint_allowed_for_exeact_integration)
+         dWorldStep(DWorld(), fixed_step);
+     else
+         dWorldQuickStep(DWorld(), fixed_step);
+     // dWorldStep(DWorld(),fixed_step);
++    normalize_subnormal_velocities();
+ }
+ 
+ void CPHIsland::Enable()
+diff --git a/src/xrPhysics/PHSimpleCharacter.cpp b/src/xrPhysics/PHSimpleCharacter.cpp
+index 7bf50d2da5cf4122ab25099d7fd6d1e88f71052e..91c921b11c66a1a2c785e32e3e24536e8dca6028 100644
+--- a/src/xrPhysics/PHSimpleCharacter.cpp
++++ b/src/xrPhysics/PHSimpleCharacter.cpp
+@@ -1,4 +1,6 @@
+ #include "StdAfx.h"
++#include <stdio.h>
++#include <cmath>
+ 
+ #include "PHDynamicData.h"
+ #include "ExtendedGeom.h"
+@@ -561,6 +563,66 @@ void CPHSimpleCharacter::PhDataUpdate(dReal /**step**/)
+     }
+     m_last_move.sub(cast_fv(dBodyGetPosition(m_body)), m_last_move);
+     m_last_move.mul(1.f / fixed_step);
++    {
++        const dReal* force = dBodyGetForce(m_body);
++
++        dReal fx = force[0];
++        dReal fy = force[1];
++        dReal fz = force[2];
++
++        bool corrected = false;
++
++        if (std::fpclassify(fx) == FP_SUBNORMAL)
++            fx = 0.f, corrected = true;
++
++        if (std::fpclassify(fy) == FP_SUBNORMAL)
++            fy = 0.f, corrected = true;
++
++        if (std::fpclassify(fz) == FP_SUBNORMAL)
++            fz = 0.f, corrected = true;
++
++        if (corrected)
++        {
++            dBodySetForce(m_body, fx, fy, fz);
++        }
++    }
++
++    if (!dBodyStateValide(m_body))
++    {
++        fprintf(stderr, "\n[PH DEBUG] INVALID BODY IN PhDataUpdate\n");
++
++        const dReal* R = dBodyGetRotation(m_body);
++        const dReal* P = dBodyGetPosition(m_body);
++        const dReal* LV = dBodyGetLinearVel(m_body);
++        const dReal* AV = dBodyGetAngularVel(m_body);
++        const dReal* T = dBodyGetTorque(m_body);
++        const dReal* F = dBodyGetForce(m_body);
++
++        fprintf(stderr, "[PH DEBUG] Rotation valid: %d\n", dM_valid(R));
++        fprintf(stderr, "[PH DEBUG] Position valid: %d\n", dV_valid(P));
++        fprintf(stderr, "[PH DEBUG] Linear velocity valid: %d\n", dV_valid(LV));
++        fprintf(stderr, "[PH DEBUG] Angular velocity valid: %d\n", dV_valid(AV));
++        fprintf(stderr, "[PH DEBUG] Torque valid: %d\n", dV_valid(T));
++        fprintf(stderr, "[PH DEBUG] Force valid: %d\n", dV_valid(F));
++
++        fprintf(stderr, "[PH DEBUG] Rotation: %a %a %a | %a %a %a | %a %a %a\n",
++            (double)R[0], (double)R[1], (double)R[2],
++            (double)R[4], (double)R[5], (double)R[6],
++            (double)R[8], (double)R[9], (double)R[10]);
++
++        fprintf(stderr, "[PH DEBUG] Position: %a %a %a\n",
++            (double)P[0], (double)P[1], (double)P[2]);
++        fprintf(stderr, "[PH DEBUG] Linear velocity: %a %a %a\n",
++            (double)LV[0], (double)LV[1], (double)LV[2]);
++        fprintf(stderr, "[PH DEBUG] Angular velocity: %a %a %a\n",
++            (double)AV[0], (double)AV[1], (double)AV[2]);
++        fprintf(stderr, "[PH DEBUG] Torque: %a %a %a\n",
++            (double)T[0], (double)T[1], (double)T[2]);
++        fprintf(stderr, "[PH DEBUG] Force: %a %a %a\n",
++            (double)F[0], (double)F[1], (double)F[2]);
++        fflush(stderr);
++    }
++
+     VERIFY2(dBodyStateValide(m_body), "WRONG BODYSTATE IN PhDataUpdate");
+     if (PhOutOfBoundaries(cast_fv(dBodyGetPosition(m_body))))
+         Disable();
+diff --git a/src/xrPhysics/PHSimpleCharacter.h b/src/xrPhysics/PHSimpleCharacter.h
+index 7cecfb274b63c954096da431760f1f7c97e28fa1..2766a12819b1a31a6cf10aa42ee365520e8e7446 100644
+--- a/src/xrPhysics/PHSimpleCharacter.h
++++ b/src/xrPhysics/PHSimpleCharacter.h
+@@ -159,6 +159,23 @@ public:
+             return false;
+     }
+     virtual EEnvironment CheckInvironment();
++    virtual bool GetGroundContact(Fvector& position, Fvector& normal) const override
++    {
++        if (!b_valide_ground_contact)
++        {
++            position.set(0.f, 0.f, 0.f);
++            normal.set(0.f, 0.f, 0.f);
++            return false;
++        }
++
++        position.set(
++            static_cast<float>(m_ground_contact_position[0]),
++            static_cast<float>(m_ground_contact_position[1]),
++            static_cast<float>(m_ground_contact_position[2]));
++        normal.set(static_cast<float>(m_ground_contact_normal[0]), static_cast<float>(m_ground_contact_normal[1]),
++            static_cast<float>(m_ground_contact_normal[2]));
++        return true;
++    }
+     virtual void GroundNormal(Fvector& norm);
+     virtual const ICollisionDamageInfo* CollisionDamageInfo() const { return this; }
+     virtual ICollisionDamageInfo* CollisionDamageInfo() { return this; }
+diff --git a/src/xrPhysics/Physics.cpp b/src/xrPhysics/Physics.cpp
+index b5fa1a1f3f65ef52747284cb437ce571da4af175..1ea0ff0cd855da97ddac5cc9111742c4e3f95efb 100644
+--- a/src/xrPhysics/Physics.cpp
++++ b/src/xrPhysics/Physics.cpp
+@@ -1,5 +1,6 @@
+ #include "StdAfx.h"
+ 
++#include <cmath>
+ #include <limits>
+ 
+ #include "PHDynamicData.h"
+@@ -389,6 +390,25 @@ void FixBody(dBodyID body, float ext_param, float mass_param)
+     dBodySetTorque(body, 0, 0, 0);
+ }
+ void FixBody(dBodyID body) { FixBody(body, fix_ext_param, fix_mass_param); }
++static void SanitizeSubnormalTorque(dBodyID body)
++{
++    const dReal* torque = dBodyGetTorque(body);
++    dReal components[3] = {torque[0], torque[1], torque[2]};
++    bool changed = false;
++
++    for (dReal& component : components)
++    {
++        if (std::fpclassify(component) == FP_SUBNORMAL)
++        {
++            component = 0.f;
++            changed = true;
++        }
++    }
++
++    if (changed)
++        dBodySetTorque(body, components[0], components[1], components[2]);
++}
++
+ void BodyCutForce(dBodyID body, float l_limit, float w_limit)
+ {
+     const dReal wa_limit = w_limit / fixed_step;
+@@ -407,6 +427,7 @@ void BodyCutForce(dBodyID body, float l_limit, float w_limit)
+             force[2] / force_mag * force_limit);
+     }
+ 
++    SanitizeSubnormalTorque(body);
+     const dReal* torque = dBodyGetTorque(body);
+     dReal torque_mag = dSqrt(dDOT(torque, torque));
+ 
+@@ -438,6 +459,7 @@ void BodyCutForce(dBodyID body, float l_limit, float w_limit)
+         dMULTIPLY0_331(new_torqu, I, wa);
+ 
+         dBodySetTorque(body, new_torqu[0], new_torqu[1], new_torqu[2]);
++        SanitizeSubnormalTorque(body);
+     }
+ }
+ 

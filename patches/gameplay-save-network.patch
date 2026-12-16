@@ -1,0 +1,2104 @@
+diff --git a/src/xrGame/Actor.cpp b/src/xrGame/Actor.cpp
+index b4564749543b300a90793721b99286475a86e054..ff699b0451fcd85342d31e4dc32683b0c8ebdf20 100644
+--- a/src/xrGame/Actor.cpp
++++ b/src/xrGame/Actor.cpp
+@@ -1869,16 +1869,11 @@ void CActor::UpdateArtefactsOnBeltAndOutfit()
+ 
+     float f_update_time = 0;
+ 
++    update_time += conditions().fdelta_time();
+     if (update_time < ARTEFACTS_UPDATE_TIME)
+-    {
+-        update_time += conditions().fdelta_time();
+         return;
+-    }
+-    else
+-    {
+-        f_update_time = update_time;
+-        update_time = 0.0f;
+-    }
++
++    f_update_time = update_time;
+ 
+     for (auto& it : inventory().m_belt)
+     {
+@@ -1922,6 +1917,8 @@ void CActor::UpdateArtefactsOnBeltAndOutfit()
+             }
+         }
+     }
++
++    update_time = 0.0f;
+ }
+ 
+ float CActor::HitArtefactsOnBelt(float hit_power, ALife::EHitType hit_type)
+diff --git a/src/xrGame/CharacterPhysicsSupport.cpp b/src/xrGame/CharacterPhysicsSupport.cpp
+index 6bcabcd57019e64ec1ada8556b66e4918004ec1a..e5a25360cf8e130dd106f425b87fe31f7de0839b 100644
+--- a/src/xrGame/CharacterPhysicsSupport.cpp
++++ b/src/xrGame/CharacterPhysicsSupport.cpp
+@@ -1083,8 +1083,8 @@ void CCharacterPhysicsSupport::CreateShell(IGameObject* who, Fvector& dp, Fvecto
+     if (anim_mov_ctrl) // we do not whant to move by long animation in root
+         BR.set_callback_overwrite(TRUE);
+ 
+-    if (!DoCharacterShellCollide())
+-        m_pPhysicsShell->DisableCharacterCollision();
++    m_pPhysicsShell->DisableCharacterCollision();
++    m_pPhysicsShell->SetIgnoreRagDoll();
+ 
+     if (m_eType != etBitting)
+         K->LL_SetBoneRoot(anim_root);
+diff --git a/src/xrGame/CustomDetector.h b/src/xrGame/CustomDetector.h
+index 8de23b1f6dafa5d45be8efceec9e0c00ffe91da3..6a7c3b1741ae4efa90c371f478b31bcd58dd899d 100644
+--- a/src/xrGame/CustomDetector.h
++++ b/src/xrGame/CustomDetector.h
+@@ -321,7 +321,7 @@ public:
+ 
+     virtual u32 ef_detector_type() const { return 1; }
+ 
+-    auto GetAfDetectRadius() const { return m_fAfVisRadius; }
++    auto GetAfDetectRadius() const { return m_fAfDetectRadius; }
+ 
+     const auto& GetZonesList() const { return m_zones; }
+ 
+diff --git a/src/xrGame/Explosive.cpp b/src/xrGame/Explosive.cpp
+index 4c08d1dfcb4054c1d39fd4dc8da175d1b4ad64fd..3e399a88edd0dd8064daf287bfd05d4ded45c92d 100644
+--- a/src/xrGame/Explosive.cpp
++++ b/src/xrGame/Explosive.cpp
+@@ -5,6 +5,7 @@
+ #include "StdAfx.h"
+ 
+ #include "Explosive.h"
++#include "explosion_direction.h"
+ 
+ #include "xrPhysics/PhysicsShell.h"
+ #include "Entity.h"
+@@ -693,14 +694,7 @@ void CExplosive::ExplodeWaveProcessObject(collide::rq_results& storage, CPhysics
+ 
+     if (l_impuls > .001f || l_hit > 0.001)
+     {
+-        Fvector l_dir;
+-        l_dir.sub(l_goPos, m_vExplodePos);
+-
+-        float rmag = _sqrt(m_fUpThrowFactor * m_fUpThrowFactor + 1.f + 2.f * m_fUpThrowFactor * l_dir.y);
+-        l_dir.y += m_fUpThrowFactor;
+-        // rmag -модуль l_dir после l_dir.y += m_fUpThrowFactor,
+-        // модуль=_sqrt(l_dir^2+y^2+2.*(l_dir,y)),y=(0,m_fUpThrowFactor,0) (до этого модуль l_dir =1)
+-        l_dir.mul(1.f / rmag); //перенормировка
++        const Fvector l_dir = explosion_direction(l_goPos, m_vExplodePos, m_fUpThrowFactor);
+         NET_Packet P;
+         SHit HS;
+         HS.GenHeader(GE_HIT, l_pGO->ID()); //		cast_game_object()->u_EventGen		(P,GE_HIT,l_pGO->ID());
+diff --git a/src/xrGame/GamePersistent.cpp b/src/xrGame/GamePersistent.cpp
+index 0c656819a1bd7bafa08defd5f5eb81ddcefd8ae9..c615be5a5e2b833203730d4a6dee0e9a545c9510 100644
+--- a/src/xrGame/GamePersistent.cpp
++++ b/src/xrGame/GamePersistent.cpp
+@@ -141,6 +141,12 @@ void CGamePersistent::OnAppEnd()
+     if (m_pMainMenu->IsActive())
+         m_pMainMenu->Activate(false);
+ 
++    if (g_pGameLevel)
++    {
++        g_pGameLevel->net_Stop();
++        DestroyLevel(g_pGameLevel);
++    }
++
+     xr_delete(m_pLoadingScreen);
+     xr_delete(m_pMainMenu);
+ 
+diff --git a/src/xrGame/HudItem.cpp b/src/xrGame/HudItem.cpp
+index e3b85fa8d71a7ca7828ea3d85d88efa6401d9f54..3728e833e948d4ed90e0ac6582538eab1c911ac8 100644
+--- a/src/xrGame/HudItem.cpp
++++ b/src/xrGame/HudItem.cpp
+@@ -290,10 +290,15 @@ u32 CHudItem::PlayHUDMotion(const shared_str& M, const shared_str& M2, BOOL bMix
+ {
+     u32 time = 0;
+ 
+-    if (isHUDAnimationExist(M.c_str()))
++    if (isHUDAnimationExist(M.c_str(), true))
+         time = PlayHUDMotion(M, bMixIn, W, state);
+-    else if (isHUDAnimationExist(M2.c_str()))
++    else if (isHUDAnimationExist(M2.c_str(), true))
+         time = PlayHUDMotion(M2, bMixIn, W, state);
++#ifdef DEBUG
++    else
++        Msg("~ [WARNING] ------ Animations [%s] and [%s] do not exist in [%s]",
++            M.c_str(), M2.c_str(), HudSection().c_str());
++#endif
+ 
+     return time;
+ }
+@@ -407,10 +412,15 @@ bool CHudItem::isHUDAnimationExist(pcstr anim_name, bool silent) const
+ 
+ pcstr CHudItem::WhichHUDAnimationExist(pcstr anim_name, pcstr anim_name2, bool silent) const
+ {
+-    if (isHUDAnimationExist(anim_name, silent))
++    if (isHUDAnimationExist(anim_name, true))
+         return anim_name;
+-    if (isHUDAnimationExist(anim_name2, silent))
++    if (isHUDAnimationExist(anim_name2, true))
+         return anim_name2;
++#ifdef DEBUG
++    if (!silent)
++        Msg("~ [WARNING] ------ Animations [%s] and [%s] do not exist in [%s]",
++            anim_name, anim_name2, HudSection().c_str());
++#endif
+     return nullptr;
+ }
+ 
+diff --git a/src/xrGame/IKLimbsController.cpp b/src/xrGame/IKLimbsController.cpp
+index 8f10ce7d99c2c142e672fa93b86537b6fa751912..cf5fe558ddf16750c4009980f969673627cdc386 100644
+--- a/src/xrGame/IKLimbsController.cpp
++++ b/src/xrGame/IKLimbsController.cpp
+@@ -167,9 +167,9 @@ bool CIKLimbsController::PredictObjectShift(const SCalculateData cd[max_size])
+     for (u16 j = 0; sz > j; ++j)
+         if (!cd[j].state.foot_step)
+         {
+-            float time = cd[j].m_limb->time_to_footstep();
++            const float time = cd[j].m_limb->time_to_footstep();
++            const float lshift = cd[j].m_limb->footstep_shift();
+ 
+-            float lshift = cd[j].m_limb->footstep_shift();
+             if (lshift < 0.f)
+             {
+                 if (time < predict_time_shift_down)
+diff --git a/src/xrGame/Inventory.cpp b/src/xrGame/Inventory.cpp
+index 68bffab997441757d9bb1726774cb4d0ecf54815..8815d28f1f75830d38ce1525ea739daec6d75dd8 100644
+--- a/src/xrGame/Inventory.cpp
++++ b/src/xrGame/Inventory.cpp
+@@ -521,22 +521,6 @@ bool CInventory::Ruck(PIItem pIItem, bool strict_placement)
+     if (in_slot)
+         pIItem->object().processing_deactivate();
+ 
+-    CGrenade* pGrenade = smart_cast<CGrenade*>(pIItem);
+-    if (pGrenade)
+-    {
+-        bool new_type = true;
+-        for (auto grenade_type : m_available_grenade_types)
+-        {
+-            if (!xr_strcmp(pGrenade->cNameSect(), grenade_type))
+-                new_type = false;
+-        }
+-        if (new_type)
+-        {
+-            m_available_grenade_types.push_back(pGrenade->cNameSect());
+-            std::sort(m_available_grenade_types.begin(), m_available_grenade_types.end());
+-        }
+-    }
+-
+     return true;
+ }
+ /*
+@@ -815,8 +799,8 @@ void CInventory::Update()
+                 }
+             }
+ 
+-            if (m_isActivatingNextGrenade)
+-                ActivateNextGrenade();
++            if (m_isActivatingNextGrenade && !ActivateNextGrenade())
++                Activate(m_iActiveSlot);
+ 
+             if (GetNextActiveSlot() != NO_ACTIVE_SLOT)
+             {
+diff --git a/src/xrGame/Inventory.h b/src/xrGame/Inventory.h
+index 499ec3f460a2cb38830b97476a0e34c8a6f20c43..028c68f7a8222543b0818388c88aaee24482c442 100644
+--- a/src/xrGame/Inventory.h
++++ b/src/xrGame/Inventory.h
+@@ -62,9 +62,7 @@ public:
+ 
+     void Activate(u16 slot, /*EActivationReason reason=eGeneral, */ bool bForce = false);
+ 
+-    xr_vector<shared_str> m_available_grenade_types;
+     bool m_isActivatingNextGrenade;
+-    bool HasNextGrenade() { return m_available_grenade_types.size() > 1; };
+     PIItem GetNextGrenade();
+     bool ActivateNextGrenade();
+     void ActivateNextGrenadeDeffered();
+diff --git a/src/xrGame/Level_network_compressed_updates.cpp b/src/xrGame/Level_network_compressed_updates.cpp
+index 84b35e1c39f653283128b3969e5472f31b0e3197..ba45b11d2f6016513f63d7bc3545dddb75e47d0b 100644
+--- a/src/xrGame/Level_network_compressed_updates.cpp
++++ b/src/xrGame/Level_network_compressed_updates.cpp
+@@ -1,6 +1,7 @@
+ #include "StdAfx.h"
+ #include "Level.h"
+ #include "xrCore/Compression/ppmd_compressor.h"
++#include "xrCore/Compression/lzo_compressor.h"
+ #include "xrPhysics/IPHWorld.h"
+ #include "xrServer_updates_compressor.h"
+ 
+@@ -8,10 +9,25 @@ void CLevel::ProcessCompressedUpdate(NET_Packet& P, const Flags8& compress_type)
+ {
+     NET_Packet uncompressed_packet;
+     u16 next_size;
+-    P.r_u16(next_size);
+     stats.ClientCompressor.Begin();
++
++    if (P.r_tell() > P.B.count || sizeof(u16) > P.B.count - P.r_tell())
++    {
++        stats.ClientCompressor.End();
++        Msg("! PPMd/LZO update error: missing compressed block size.");
++        return;
++    }
++
++    P.r_u16(next_size);
+     while (next_size)
+     {
++        if (P.r_tell() > P.B.count || next_size > P.B.count - P.r_tell())
++        {
++            stats.ClientCompressor.End();
++            Msg("! PPMd/LZO update error: compressed block exceeds packet size.");
++            return;
++        }
++
+         if (compress_type.test(eto_ppmd_compression))
+         {
+             R_ASSERT(m_trained_stream);
+@@ -22,20 +38,51 @@ void CLevel::ProcessCompressedUpdate(NET_Packet& P, const Flags8& compress_type)
+         {
+             R_ASSERT(m_lzo_dictionary.data);
+             uncompressed_packet.B.count = sizeof(uncompressed_packet.B.data);
+-            lzo_decompress_dict(P.B.data + P.r_tell(), next_size, uncompressed_packet.B.data,
+-                uncompressed_packet.B.count, m_lzo_working_memory, m_lzo_dictionary.data, m_lzo_dictionary.size);
++            const int lzo_result = lzo_decompress_dict(P.B.data + P.r_tell(), next_size,
++                uncompressed_packet.B.data, uncompressed_packet.B.count, m_lzo_working_memory,
++                m_lzo_dictionary.data, m_lzo_dictionary.size);
++
++            if (lzo_result != LZO_CODEC_OK)
++            {
++                stats.ClientCompressor.End();
++                Msg("! LZO update decompression failed. Error code: %d", lzo_result);
++                return;
++            }
+         }
+         else
+         {
+             NODEFAULT;
+         }
+ 
+-        VERIFY2(
+-            uncompressed_packet.B.count <= sizeof(uncompressed_packet.B.data), "stack owerflow after decompressing");
++        if (compress_type.test(eto_ppmd_compression) &&
++            (!uncompressed_packet.B.count ||
++             uncompressed_packet.B.count > sizeof(uncompressed_packet.B.data)))
++        {
++            stats.ClientCompressor.End();
++            Msg("! PPMd update decompression failed or output size is invalid.");
++            return;
++        }
++
++        if (compress_type.test(eto_lzo_compression) &&
++            (!uncompressed_packet.B.count ||
++             uncompressed_packet.B.count > sizeof(uncompressed_packet.B.data)))
++        {
++            stats.ClientCompressor.End();
++            Msg("! LZO update decompression returned an invalid output size.");
++            return;
++        }
+ 
+         P.r_seek(P.r_tell() + next_size);
+         uncompressed_packet.r_seek(0);
+         Objects.net_Import(&uncompressed_packet);
++
++        if (P.r_tell() > P.B.count || sizeof(u16) > P.B.count - P.r_tell())
++        {
++            stats.ClientCompressor.End();
++            Msg("! PPMd/LZO update error: missing next block size.");
++            return;
++        }
++
+         P.r_u16(next_size);
+     }
+     stats.ClientCompressor.End();
+diff --git a/src/xrGame/MainMenu.cpp b/src/xrGame/MainMenu.cpp
+index 220287563a84c9f82638bbaf43daa1bf4a765ac3..4e55b773eee0c2c4da6a46dfe8fb574214743834 100644
+--- a/src/xrGame/MainMenu.cpp
++++ b/src/xrGame/MainMenu.cpp
+@@ -378,9 +378,6 @@ void CMainMenu::IR_OnKeyboardPress(int dik)
+         Console->Show();
+         return;
+ 
+-    case kEDITOR:
+-        Device.editor().SwitchToNextState();
+-        return;
+     }
+ 
+     CDialogHolder::IR_UIOnKeyboardPress(dik);
+diff --git a/src/xrGame/PHMovementControl.cpp b/src/xrGame/PHMovementControl.cpp
+index 270187362da5eb45d08e1598a489df26ff1734d1..0a001691289ac1f1efb8fd2ee3e7512398938d81 100644
+--- a/src/xrGame/PHMovementControl.cpp
++++ b/src/xrGame/PHMovementControl.cpp
+@@ -1651,6 +1651,17 @@ void CPHMovementControl::GetCharacterPosition(Fvector& P)
+     VERIFY(m_character);
+     m_character->GetPosition(P);
+ }
++bool CPHMovementControl::GetGroundContact(Fvector& position, Fvector& normal) const
++{
++    if (!CharacterExist())
++    {
++        position.set(0.f, 0.f, 0.f);
++        normal.set(0.f, 0.f, 0.f);
++        return false;
++    }
++
++    return m_character->GetGroundContact(position, normal);
++}
+ void CPHMovementControl::InterpolatePosition(Fvector& P)
+ {
+     VERIFY(m_character && m_character->b_exist);
+diff --git a/src/xrGame/PHMovementControl.h b/src/xrGame/PHMovementControl.h
+index 72afeeb7c99004499657f8194b03a7d6945a8e35..38ae01d9f002587e25eedcc823cd0e12e02272a3 100644
+--- a/src/xrGame/PHMovementControl.h
++++ b/src/xrGame/PHMovementControl.h
+@@ -224,6 +224,7 @@ public:
+     void SetPosition(const Fvector& P);
+     void GetPosition(Fvector& P);
+     void GetCharacterPosition(Fvector& P);
++    bool GetGroundContact(Fvector& position, Fvector& normal) const;
+     void InterpolatePosition(Fvector& P);
+     bool TryPosition(Fvector& pos);
+     bool IsCharacterEnabled();
+diff --git a/src/xrGame/UIZoneMap.cpp b/src/xrGame/UIZoneMap.cpp
+index fc91539225c5ad781094a0cc347bbf89b7b73341..ec7e5f47839493306cf1cac93e3d00a130df501f 100644
+--- a/src/xrGame/UIZoneMap.cpp
++++ b/src/xrGame/UIZoneMap.cpp
+@@ -120,6 +120,11 @@ void CUIZoneMap::Init(bool motionIconAttached, CUIXml& maingameXml)
+     }
+ }
+ 
++void CUIZoneMap::Update()
++{
++    Update(smart_cast<CActor*>(Level().CurrentViewEntity()));
++}
++
+ void CUIZoneMap::Update(const CActor* actor)
+ {
+     if (!(Device.dwFrame % 20) && IsGameTypeSingle())
+@@ -137,11 +142,27 @@ void CUIZoneMap::Update(const CActor* actor)
+         m_Counter_text.SetText(text_str);
+     }
+ 
+-    UpdateRadar(Device.vCameraPosition);
++    m_activeMap->SetActivePoint(Device.vCameraPosition);
+     float h, p;
+     Device.vCameraDirection.getHP(h, p);
+     SetHeading(-h);
+ 
++    CUIWindow::Update();
++
++    if (m_pointerDistanceText)
++    {
++        if (m_activeMap->GetPointerDistance() > 0.5f)
++        {
++            string64 str;
++            xr_sprintf(str, "%.0f m", m_activeMap->GetPointerDistance());
++            m_pointerDistanceText->SetText(str);
++        }
++        else
++        {
++            m_pointerDistanceText->SetText("");
++        }
++    }
++
+     if (m_clock_wnd)
+     {
+         m_clock_wnd->SetText(GetGameTimeAsString(InventoryUtilities::etpTimeToMinutes).c_str());
+@@ -164,25 +185,6 @@ void CUIZoneMap::SetHeading(const float angle) const
+         m_compass->SetHeading(angle);
+ };
+ 
+-void CUIZoneMap::UpdateRadar(Fvector pos)
+-{
+-    m_activeMap->SetActivePoint(pos);
+-
+-    if (m_pointerDistanceText)
+-    {
+-        if (m_activeMap->GetPointerDistance() > 0.5f)
+-        {
+-            string64 str;
+-            xr_sprintf(str, "%.0f m", m_activeMap->GetPointerDistance());
+-            m_pointerDistanceText->SetText(str);
+-        }
+-        else
+-        {
+-            m_pointerDistanceText->SetText("");
+-        }
+-    }
+-}
+-
+ bool CUIZoneMap::ZoomIn() { return true; }
+ bool CUIZoneMap::ZoomOut() { return true; }
+ 
+diff --git a/src/xrGame/UIZoneMap.h b/src/xrGame/UIZoneMap.h
+index f2b252f268dfd920791a6faaf2403a724e70558e..b02a9c891a7f1ae36ec0a63d817f1f297cd57c7a 100644
+--- a/src/xrGame/UIZoneMap.h
++++ b/src/xrGame/UIZoneMap.h
+@@ -23,6 +23,7 @@ public:
+ 
+     void Init(bool motionIconAttached, CUIXml& maingameXml);
+ 
++    void Update() override;
+     void Update(const CActor* actor);
+ 
+     bool ZoomIn();
+@@ -39,5 +40,4 @@ public:
+ 
+ private:
+     void SetHeading(float angle) const;
+-    void UpdateRadar(Fvector pos);
+ };
+diff --git a/src/xrGame/Weapon.cpp b/src/xrGame/Weapon.cpp
+index 777e234e803421f7d97700d82ce4349fb4f2b2ca..6b27d0f0a5bbc1172ba5bd509fcbc941f9243d6f 100644
+--- a/src/xrGame/Weapon.cpp
++++ b/src/xrGame/Weapon.cpp
+@@ -401,6 +401,8 @@ void CWeapon::Load(LPCSTR section)
+     m_pdm.m_fPDM_disp_crouch_no_acc = READ_IF_EXISTS(pSettings, r_float, section, "PDM_disp_crouch_no_acc", 1.0f);
+ 
+     m_crosshair_inertion = READ_IF_EXISTS(pSettings, r_float, section, "crosshair_inertion", 5.91f);
++    m_show_crosshair_while_firing = IsGameTypeSingle() &&
++        pSettings->read_if_exists<bool>(section, "show_crosshair_while_firing", false);
+     m_first_bullet_controller.load(section);
+     fireDispersionConditionFactor = pSettings->r_float(section, "fire_dispersion_condition_factor");
+ 
+@@ -1853,7 +1855,11 @@ float CWeapon::Weight() const
+     return res;
+ }
+ 
+-bool CWeapon::show_crosshair() { return !IsPending() && (!IsZoomed() || !ZoomHideCrosshair()); }
++bool CWeapon::show_crosshair()
++{
++    const bool visible_during_fire = m_show_crosshair_while_firing && GetState() == eFire;
++    return (!IsPending() || visible_during_fire) && (!IsZoomed() || !ZoomHideCrosshair());
++}
+ bool CWeapon::show_indicators() { return !(IsZoomed() && ZoomTexture()); }
+ float CWeapon::GetConditionToShow() const
+ {
+diff --git a/src/xrGame/Weapon.h b/src/xrGame/Weapon.h
+index 3f4c723efe4e3047c2dec39a4e37d6e62eab9d8f..19f1781a6022ab419c16fa058e401c2abbdeec12 100644
+--- a/src/xrGame/Weapon.h
++++ b/src/xrGame/Weapon.h
+@@ -499,6 +499,7 @@ public:
+     virtual BOOL ParentIsActor();
+ 
+ private:
++    bool m_show_crosshair_while_firing{false};
+     virtual bool install_upgrade_ammo_class(LPCSTR section, bool test);
+     bool install_upgrade_disp(LPCSTR section, bool test);
+     bool install_upgrade_hit(LPCSTR section, bool test);
+diff --git a/src/xrGame/WeaponKnife.cpp b/src/xrGame/WeaponKnife.cpp
+index 3aada844a35d21412211ec92037ad86c8fd6ca51..bb237d2662141537a08da9ed605892492fc53468 100644
+--- a/src/xrGame/WeaponKnife.cpp
++++ b/src/xrGame/WeaponKnife.cpp
+@@ -542,6 +542,9 @@ void CWeaponKnife::OnRender()
+         // victim_end.add				(m_dbg_data.m_pick_vector);
+         // renderer.draw_line			(Fidentity, m_dbg_data.m_pos, victim_end, color_xrgb(0, 255, 255));
+     }
++    if (!g_bDrawBulletHit)
++        return;
++
+     float hit_power = 1.f;
+     for (dbg_draw_data::targets_t::const_iterator i = m_dbg_data.m_targets_vectors.begin(),
+                                                   ie = m_dbg_data.m_targets_vectors.end();
+diff --git a/src/xrGame/WeaponMagazined.cpp b/src/xrGame/WeaponMagazined.cpp
+index 19c01ca883988ab086d2ecb083251cc92a66a402..d66391c5e61328a6fd0b0651cf499d4d381bc9df 100644
+--- a/src/xrGame/WeaponMagazined.cpp
++++ b/src/xrGame/WeaponMagazined.cpp
+@@ -58,9 +58,6 @@ bool CWeaponMagazined::WeaponSoundExist(pcstr section, pcstr sound_name) const
+     pcstr str;
+     if (process_if_exists_set(section, sound_name, &CInifile::r_string, str, true))
+         return true;
+-#ifdef DEBUG
+-    Msg("~ [WARNING] ------ Sound [%s] does not exist in [%s]", sound_name, section);
+-#endif
+     return false;
+ }
+ 
+@@ -1331,10 +1328,6 @@ bool CWeaponMagazined::GetBriefInfo(II_BriefInfo& info)
+     else
+         info.fire_mode = "";
+ 
+-    if (m_pInventory->ModifyFrame() <= m_BriefInfo_CalcFrame)
+-    {
+-        return false;
+-    }
+     GetSuitableAmmoTotal(); // update m_BriefInfo_CalcFrame
+ 
+     info.grenade = "";
+diff --git a/src/xrGame/WeaponMagazinedWGrenade.cpp b/src/xrGame/WeaponMagazinedWGrenade.cpp
+index 455ab96f0345361e07a1242e82fb06f2ac344663..4337b6adf255d36978aead72341229d99aefda43 100644
+--- a/src/xrGame/WeaponMagazinedWGrenade.cpp
++++ b/src/xrGame/WeaponMagazinedWGrenade.cpp
+@@ -942,9 +942,6 @@ bool CWeaponMagazinedWGrenade::GetBriefInfo(II_BriefInfo& info)
+             info.fire_mode._set(int_str);
+         }
+     }
+-    if (m_pInventory->ModifyFrame() <= m_BriefInfo_CalcFrame)
+-        return false;
+-
+     const size_t at_size = m_bGrenadeMode ? m_ammoTypes2.size() : m_ammoTypes.size();
+     if (unlimited_ammo() || at_size == 0)
+     {
+diff --git a/src/xrGame/alife_dynamic_object.cpp b/src/xrGame/alife_dynamic_object.cpp
+index 83c4aa8d21088840d992d1e8d11fe01bb0438499..0a7d9c18c30d318146dd25a9c9a313219bab43cd 100644
+--- a/src/xrGame/alife_dynamic_object.cpp
++++ b/src/xrGame/alife_dynamic_object.cpp
+@@ -17,6 +17,11 @@
+ #include "xrAICore/Navigation/game_graph.h"
+ #include "xrServer.h"
+ 
++#ifdef DEBUG
++#include "ai_debug.h"
++extern Flags32 psAI_Flags;
++#endif
++
+ void CSE_ALifeDynamicObject::on_spawn()
+ {
+ #ifdef DEBUG
+@@ -203,12 +208,10 @@ void CSE_ALifeInventoryBox::add_online(const bool& update_registries)
+         object->alife().server().entity_Destroy(l_tpAbstract);
+ 
+ #ifdef DEBUG
+-        //		if (psAI_Flags.test(aiALife))
+-        //			Msg					("[LSS] Spawning item
+-        //[%s][%s][%d]",l_tpALifeInventoryItem->base()->name_replace(),*l_tpALifeInventoryItem->base()->s_name,l_tpALifeDynamicObject->ID);
+-        Msg("[LSS][%d] Going online [%d][%s][%d] with parent [%d][%s] on '%s'", Device.dwFrame, Device.dwTimeGlobal,
+-            l_tpALifeInventoryItem->base()->name_replace(), l_tpALifeInventoryItem->base()->ID, ID, name_replace(),
+-            "*SERVER*");
++        if (psAI_Flags.test(aiALife))
++            Msg("[LSS][%d] Going online [%d][%s][%d] with parent [%d][%s] on '%s'", Device.dwFrame, Device.dwTimeGlobal,
++                l_tpALifeInventoryItem->base()->name_replace(), l_tpALifeInventoryItem->base()->ID, ID, name_replace(),
++                "*SERVER*");
+ #endif
+ 
+         l_tpALifeDynamicObject->o_Position = object->o_Position;
+@@ -236,11 +239,9 @@ void CSE_ALifeInventoryBox::add_offline(
+         CSE_ALifeInventoryItem* inventory_item = smart_cast<CSE_ALifeInventoryItem*>(child);
+         VERIFY2(inventory_item, "Non inventory item object has parent?!");
+ #ifdef DEBUG
+-        //		if (psAI_Flags.test(aiALife))
+-        //			Msg					("[LSS] Destroying item
+-        //[%s][%s][%d]",inventory_item->base()->name_replace(),*inventory_item->base()->s_name,inventory_item->base()->ID);
+-        Msg("[LSS][%d] Going offline [%d][%s][%d] with parent [%d][%s] on '%s'", Device.dwFrame, Device.dwTimeGlobal,
+-            inventory_item->base()->name_replace(), inventory_item->base()->ID, ID, name_replace(), "*SERVER*");
++        if (psAI_Flags.test(aiALife))
++            Msg("[LSS][%d] Going offline [%d][%s][%d] with parent [%d][%s] on '%s'", Device.dwFrame, Device.dwTimeGlobal,
++                inventory_item->base()->name_replace(), inventory_item->base()->ID, ID, name_replace(), "*SERVER*");
+ #endif
+ 
+         ALife::_OBJECT_ID item_id = inventory_item->base()->ID;
+diff --git a/src/xrGame/alife_storage_manager.h b/src/xrGame/alife_storage_manager.h
+index 56d9e25ca081180b12b0e81ea10b331f85f3453e..3e9d5156dea69103f80dc7f460426454902b2092 100644
+--- a/src/xrGame/alife_storage_manager.h
++++ b/src/xrGame/alife_storage_manager.h
+@@ -30,6 +30,7 @@ private:
+ public:
+     IC CALifeStorageManager(IPureServer* server, LPCSTR section);
+     virtual ~CALifeStorageManager();
++    static bool normalize_save_name(pcstr input, xr_string& output, size_t max_length);
+     bool load(LPCSTR save_name = 0);
+     void save(LPCSTR save_name = 0, bool update_name = true);
+     void save(NET_Packet& net_packet);
+diff --git a/src/xrGame/alife_switch_manager.cpp b/src/xrGame/alife_switch_manager.cpp
+index bc28689bcc414de2cf5e794a1bbd8c38ddbfe2d7..421d9c67134b8eee3a91944983ea75b0fb351e62 100644
+--- a/src/xrGame/alife_switch_manager.cpp
++++ b/src/xrGame/alife_switch_manager.cpp
+@@ -107,10 +107,10 @@ void CALifeSwitchManager::switch_online(CSE_ALifeDynamicObject* object)
+ {
+     START_PROFILE("ALife/switch/switch_online")
+ #ifdef DEBUG
+-    //	if (psAI_Flags.test(aiALife))
+-    Msg("[LSS][%d] Going online [%d][%s][%d] ([%f][%f][%f] : [%f][%f][%f]), on '%s'", Device.dwFrame,
+-        Device.dwTimeGlobal, object->name_replace(), object->ID, VPUSH(graph().actor()->o_Position),
+-        VPUSH(object->o_Position), "*SERVER*");
++    if (psAI_Flags.test(aiALife))
++        Msg("[LSS][%d] Going online [%d][%s][%d] ([%f][%f][%f] : [%f][%f][%f]), on '%s'", Device.dwFrame,
++            Device.dwTimeGlobal, object->name_replace(), object->ID, VPUSH(graph().actor()->o_Position),
++            VPUSH(object->o_Position), "*SERVER*");
+ #endif
+     object->switch_online();
+     STOP_PROFILE
+@@ -120,10 +120,10 @@ void CALifeSwitchManager::switch_offline(CSE_ALifeDynamicObject* object)
+ {
+     START_PROFILE("ALife/switch/switch_offline")
+ #ifdef DEBUG
+-    //	if (psAI_Flags.test(aiALife))
+-    Msg("[LSS][%d] Going offline [%d][%s][%d] ([%f][%f][%f] : [%f][%f][%f]), on '%s'", Device.dwFrame,
+-        Device.dwTimeGlobal, object->name_replace(), object->ID, VPUSH(graph().actor()->o_Position),
+-        VPUSH(object->o_Position), "*SERVER*");
++    if (psAI_Flags.test(aiALife))
++        Msg("[LSS][%d] Going offline [%d][%s][%d] ([%f][%f][%f] : [%f][%f][%f]), on '%s'", Device.dwFrame,
++            Device.dwTimeGlobal, object->name_replace(), object->ID, VPUSH(graph().actor()->o_Position),
++            VPUSH(object->o_Position), "*SERVER*");
+ #endif
+     object->switch_offline();
+     STOP_PROFILE
+diff --git a/src/xrGame/alife_trader_abstract.cpp b/src/xrGame/alife_trader_abstract.cpp
+index c8cd214e1dbb0b8bc79a8791beb778b7868a3f73..5e0576213c09b013ba11f77eb9349825ee735fcc 100644
+--- a/src/xrGame/alife_trader_abstract.cpp
++++ b/src/xrGame/alife_trader_abstract.cpp
+@@ -180,12 +180,10 @@ void add_online_impl(CSE_ALifeDynamicObject* object, const bool& update_registri
+         object->alife().server().entity_Destroy(l_tpAbstract);
+ 
+ #ifdef DEBUG
+-        //		if (psAI_Flags.test(aiALife))
+-        //			Msg					("[LSS] Spawning item
+-        //[%s][%s][%d]",l_tpALifeInventoryItem->base()->name_replace(),*l_tpALifeInventoryItem->base()->s_name,l_tpALifeDynamicObject->ID);
+-        Msg("[LSS][%d] Going online [%d][%s][%d] with parent [%d][%s] on '%s'", Device.dwFrame, Device.dwTimeGlobal,
+-            l_tpALifeInventoryItem->base()->name_replace(), l_tpALifeInventoryItem->base()->ID, object->ID,
+-            object->name_replace(), "*SERVER*");
++        if (psAI_Flags.test(aiALife))
++            Msg("[LSS][%d] Going online [%d][%s][%d] with parent [%d][%s] on '%s'", Device.dwFrame, Device.dwTimeGlobal,
++                l_tpALifeInventoryItem->base()->name_replace(), l_tpALifeInventoryItem->base()->ID, object->ID,
++                object->name_replace(), "*SERVER*");
+ #endif
+ 
+         //		R_ASSERT3
+@@ -226,12 +224,10 @@ void add_offline_impl(
+         CSE_ALifeInventoryItem* inventory_item = smart_cast<CSE_ALifeInventoryItem*>(child);
+         VERIFY2(inventory_item, "Non inventory item object has parent?!");
+ #ifdef DEBUG
+-        //		if (psAI_Flags.test(aiALife))
+-        //			Msg					("[LSS] Destroying item
+-        //[%s][%s][%d]",inventory_item->base()->name_replace(),*inventory_item->base()->s_name,inventory_item->base()->ID);
+-        Msg("[LSS][%d] Going offline [%d][%s][%d] with parent [%d][%s] on '%s'", Device.dwFrame, Device.dwTimeGlobal,
+-            inventory_item->base()->name_replace(), inventory_item->base()->ID, object->ID, object->name_replace(),
+-            "*SERVER*");
++        if (psAI_Flags.test(aiALife))
++            Msg("[LSS][%d] Going offline [%d][%s][%d] with parent [%d][%s] on '%s'", Device.dwFrame, Device.dwTimeGlobal,
++                inventory_item->base()->name_replace(), inventory_item->base()->ID, object->ID, object->name_replace(),
++                "*SERVER*");
+ #endif
+ 
+         ALife::_OBJECT_ID item_id = inventory_item->base()->ID;
+diff --git a/src/xrGame/alife_update_manager.cpp b/src/xrGame/alife_update_manager.cpp
+index 8012d38824fe57c1c856778628a5768d2ff8e21c..58fae0ebdaa08dda6f57118849d32a76aa5fb504 100644
+--- a/src/xrGame/alife_update_manager.cpp
++++ b/src/xrGame/alife_update_manager.cpp
+@@ -189,7 +189,7 @@ bool CALifeUpdateManager::change_level(NET_Packet& net_packet)
+     }
+ 
+     string256 autoave_name;
+-    strconcat(sizeof(autoave_name), autoave_name, Core.UserName, " - ", "autosave");
++    strconcat(sizeof(autoave_name), autoave_name, "Abdul_Musaev", " - ", "autosave");
+     LPCSTR temp0 = strchr(m_server_command_line->c_str(), '/');
+     VERIFY(temp0);
+     string256 temp;
+diff --git a/src/xrGame/autosave_manager.cpp b/src/xrGame/autosave_manager.cpp
+index 59a52557e2651f2ce411b5f89431d1d640c809c5..657ad4daacc566b1a08e275152083804fd99b5cb 100644
+--- a/src/xrGame/autosave_manager.cpp
++++ b/src/xrGame/autosave_manager.cpp
+@@ -61,7 +61,7 @@ void CAutosaveManager::shedule_Update(u32 dt)
+     update_autosave_time();
+ 
+     string_path temp;
+-    strconcat(sizeof(temp), temp, Core.UserName, " - ", "autosave");
++    strconcat(sizeof(temp), temp, "Abdul_Musaev", " - ", "autosave");
+     NET_Packet net_packet;
+     net_packet.w_begin(M_SAVE_GAME);
+     net_packet.w_stringZ(temp);
+diff --git a/src/xrGame/client_spawn_manager.cpp b/src/xrGame/client_spawn_manager.cpp
+index 7cb7cac1ba713a2e91b175c282cb0a896de5094f..8c21875e2e4b88b1cdef192a4b8ad454d1a89ff0 100644
+--- a/src/xrGame/client_spawn_manager.cpp
++++ b/src/xrGame/client_spawn_manager.cpp
+@@ -74,8 +74,9 @@ void CClientSpawnManager::remove(
+     REQUESTED_REGISTRY::iterator I = registry.find(requested_id);
+     if (I == registry.end())
+     {
+-        GEnv.ScriptEngine->script_log(LuaMessageType::Error,
+-            "There is no spawn callback on object with id %d from object with id %d!", requesting_id, requested_id);
++        if (!no_warning)
++            GEnv.ScriptEngine->script_log(LuaMessageType::Error,
++                "There is no spawn callback on object with id %d from object with id %d!", requesting_id, requested_id);
+         return;
+     }
+ 
+@@ -196,7 +197,8 @@ void CClientSpawnManager::dump(ALife::_OBJECT_ID requesting_id) const
+         REQUESTED_REGISTRY::const_iterator i = (*I).second.begin();
+         REQUESTED_REGISTRY::const_iterator e = (*I).second.end();
+         for (; i != e; ++i)
+-            Msg("! CClientSpawnManager::dump[id %d waits for %d]", requesting_id, (*i).first);
++            if ((*I).first == requesting_id || (*i).first == requesting_id)
++                Msg("! CClientSpawnManager::dump[id %d waits for %d]", (*i).first, (*I).first);
+     }
+ }
+ #endif // DEBUG
+diff --git a/src/xrGame/explosion_direction.h b/src/xrGame/explosion_direction.h
+new file mode 100644
+--- /dev/null
++++ b/src/xrGame/explosion_direction.h
+@@ -0,0 +1,14 @@
++#pragma once
++
++#include "Common/Common.hpp"
++#include "xrCore/xrCore.h"
++
++inline Fvector explosion_direction(const Fvector& objectPosition, const Fvector& explosionPosition, float upThrowFactor)
++{
++    Fvector direction;
++    direction.sub(objectPosition, explosionPosition);
++    direction.normalize_safe();
++    direction.y += upThrowFactor;
++    direction.normalize_safe();
++    return direction;
++}
+diff --git a/src/xrGame/fs_registrator_script.cpp b/src/xrGame/fs_registrator_script.cpp
+index 9fc7799eb2fd3fc989951e3c6870663e06326472..969d9d581bb141fa891d215669783d79548b9e79 100644
+--- a/src/xrGame/fs_registrator_script.cpp
++++ b/src/xrGame/fs_registrator_script.cpp
+@@ -4,6 +4,57 @@
+ 
+ #include "base_client_classes_wrappers.h"
+ 
++#if defined(XR_PLATFORM_APPLE)
++#include <iconv.h>
++#endif
++
++static xr_string convert_script_encoding(pcstr input, pcstr to_encoding, pcstr from_encoding)
++{
++    if (!input)
++        return "";
++
++#if defined(XR_PLATFORM_APPLE)
++    iconv_t converter = iconv_open(to_encoding, from_encoding);
++    if (converter == (iconv_t)-1)
++        return input;
++
++    const size_t input_size = xr_strlen(input);
++    xr_string output(input_size * 4 + 16, '\\0');
++
++    char* input_ptr = const_cast<char*>(input);
++    size_t input_left = input_size;
++    char* output_ptr = &output[0];
++    size_t output_left = output.size();
++
++    const size_t result = iconv(
++        converter, &input_ptr, &input_left, &output_ptr, &output_left);
++
++    iconv_close(converter);
++
++    if (result == (size_t)-1 || input_left != 0)
++        return input;
++
++    output.resize(static_cast<size_t>(output_ptr - output.data()));
++    return output;
++#else
++    return input;
++#endif
++}
++
++static LPCSTR utf8_to_cp1251_script(pcstr input)
++{
++    static xr_string result;
++    result = convert_script_encoding(input, "CP1251", "UTF-8");
++    return result.c_str();
++}
++
++static LPCSTR cp1251_to_utf8_script(pcstr input)
++{
++    static xr_string result;
++    result = convert_script_encoding(input, "UTF-8", "CP1251");
++    return result.c_str();
++}
++
+ LPCSTR get_file_age_str(CLocatorAPI* fs, LPCSTR nm);
+ CLocatorAPI* getFS() { return &FS; }
+ LPCSTR update_path_script(CLocatorAPI* fs, LPCSTR initial, LPCSTR src)
+@@ -283,6 +334,8 @@ void fs_registrator::script_register(lua_State* luaState)
+             .def("file_list_open", &file_list_open_script_2)
+             .def("file_list_open_ex", &file_list_open_ex),
+ 
+-        def("getFS", getFS)
++        def("getFS", getFS),
++        def("utf8_to_cp1251", &utf8_to_cp1251_script),
++        def("cp1251_to_utf8", &cp1251_to_utf8_script)
+     ];
+ }
+diff --git a/src/xrGame/game_cl_mp.cpp b/src/xrGame/game_cl_mp.cpp
+index 231dc63208b4480469b555adafd47175cbb0a1d9..ca539bb5a28e86ecf2b77017dabd74e4f2f9359f 100644
+--- a/src/xrGame/game_cl_mp.cpp
++++ b/src/xrGame/game_cl_mp.cpp
+@@ -1734,7 +1734,8 @@ void game_cl_mp::decompress_and_save_screenshot(LPCSTR file_name, u8* data, u32
+ 
+     if (original_size != file_size)
+     {
+-        Msg("! WARNING: original and downloaded file size are different !");
++        Msg("! ERROR: PPMD decompression failed or returned an invalid size!");
++        return;
+     }
+     string_path screen_shot_path;
+     FS.update_path(screen_shot_path, "$screenshots$", file_name);
+@@ -1765,7 +1766,8 @@ void game_cl_mp::decompress_and_process_config(LPCSTR file_name, u8* data, u32 d
+ 
+     if (original_size != file_size)
+     {
+-        Msg("! WARNING: original and downloaded file size are different !");
++        Msg("! ERROR: PPMD decompression failed or returned an invalid size!");
++        return;
+     }
+     string_path screen_shot_path;
+     FS.update_path(screen_shot_path, "$screenshots$", file_name);
+diff --git a/src/xrGame/ik_object_shift.cpp b/src/xrGame/ik_object_shift.cpp
+index 826cee1d22cd1fcffc309df62a18fe74f0939bfb..0983042eb9f2f51ea33012538d6702efbf8b2411 100644
+--- a/src/xrGame/ik_object_shift.cpp
++++ b/src/xrGame/ik_object_shift.cpp
+@@ -163,8 +163,14 @@ void object_shift::set_taget(float taget_, float time)
+ 
+     speed = speed + accel * time_pased + aaccel * time_pased * time_pased / 2.f;
+ 
++    // Ignore subnormal numerical residue in the shift velocity.
++    if (std::fpclassify(speed) == FP_SUBNORMAL)
++        speed = 0.f;
++
+     // accel += aaccel * time_pased;
+     float x = taget - current;
++    if (std::fpclassify(x) == FP_SUBNORMAL)
++        x = 0.f;
+ 
+     // float x = clamp_taget_to_max_possible_shift_speed_return_shift_taget( taget, current, speed, time );
+ 
+@@ -193,6 +199,26 @@ void object_shift::set_taget(float taget_, float time)
+         }
+     }
+ 
++    if (!_valid(accel))
++
++    {
++
++        Msg("!!! IK SHIFT INVALID ACCEL !!!");
++
++        Msg("target=%g time=%g current=%g x=%g", taget, time, current, x);
++
++        Msg("speed=%g accel=%g aaccel=%g", speed, accel, aaccel);
++
++        Msg("time_global=%g current_time=%g taget_time=%g",
++
++            time_global, current_time, taget_time);
++
++        Msg("time_pased=%g sq_time=%g fTimeDelta=%g",
++
++            time_pased, sq_time, Device.fTimeDelta);
++
++    }
++
+     VERIFY(_valid(accel));
+ 
+     current_time = time_global;
+diff --git a/src/xrGame/inventory_quickswitch.cpp b/src/xrGame/inventory_quickswitch.cpp
+index e102960d96b5cd66b0ba8bc7fe9a37fada5d2046..5053d8492386e5d0232b80aa545b6f880466fd49 100644
+--- a/src/xrGame/inventory_quickswitch.cpp
++++ b/src/xrGame/inventory_quickswitch.cpp
+@@ -243,43 +243,39 @@ bool priority_group::is_item_in_group(shared_str const& section_name) const
+ 
+ void CInventory::ActivateNextGrenadeDeffered()
+ {
+-    m_isActivatingNextGrenade = HasNextGrenade();
++    m_isActivatingNextGrenade = GetNextGrenade() != nullptr;
+     if (m_isActivatingNextGrenade)
+         Activate(NO_ACTIVE_SLOT);
+ }
+ 
+ PIItem CInventory::GetNextGrenade()
+ {
+-    int count_types = m_available_grenade_types.size();
+-
+-    if (count_types > 1)
++    PIItem current = ActiveItem();
++    if (!current)
++        return nullptr;
++
++    const shared_str& current_section = current->object().cNameSect();
++    PIItem first = nullptr;
++    PIItem next = nullptr;
++    for (PIItem item : m_ruck)
+     {
+-        int curr_num = 0;
+-        for (auto grenade_type : m_available_grenade_types)
+-        {
+-            if (!xr_strcmp(ActiveItem()->cast_game_object()->cNameSect(), grenade_type))
+-                break;
+-            curr_num++;
+-        }
+-        int next_num = curr_num + 1;
+-        if (next_num >= count_types)
+-            next_num = 0;
+-
+-        shared_str sect_next_grn = m_available_grenade_types[next_num];
+-
+-        for (auto itm : m_ruck)
+-        {
+-            CGrenade* pGrenade = smart_cast<CGrenade*>(itm);
+-            if (pGrenade && !xr_strcmp(pGrenade->cNameSect(), sect_next_grn))
+-                return itm;
+-        }
++        CGrenade* grenade = smart_cast<CGrenade*>(item);
++        if (!grenade || !xr_strcmp(grenade->cNameSect(), current_section))
++            continue;
++
++        const shared_str& section = grenade->cNameSect();
++        if (!first || section < first->object().cNameSect())
++            first = item;
++        if (current_section < section && (!next || section < next->object().cNameSect()))
++            next = item;
+     }
+ 
+-    return nullptr;
++    return next ? next : first;
+ }
+ 
+ bool CInventory::ActivateNextGrenade()
+ {
++    m_isActivatingNextGrenade = false;
+     if (m_iActiveSlot == NO_ACTIVE_SLOT)
+         return false;
+ 
+@@ -294,7 +290,6 @@ bool CInventory::ActivateNextGrenade()
+     PIItem current_item = ActiveItem();
+     if (current_item)
+     {
+-        m_isActivatingNextGrenade = false;
+         Ruck(current_item);
+         Slot(new_item->BaseSlot(), new_item);
+     }
+diff --git a/src/xrGame/inventory_upgrade_base.cpp b/src/xrGame/inventory_upgrade_base.cpp
+index 44250bdc009fc7462c5a936ee51d8978b281aeaa..6fed40e14e509e18d18c955c9b3a70cbff7ac9a9 100644
+--- a/src/xrGame/inventory_upgrade_base.cpp
++++ b/src/xrGame/inventory_upgrade_base.cpp
+@@ -26,7 +26,7 @@ void UpgradeBase::construct(const shared_str& upgrade_id, Manager& manager_r)
+     m_known = false;
+ 
+ #ifndef MASTER_GOLD
+-    if (pSettings->section_exist(m_id))
++    if (!pSettings->section_exist(m_id))
+         Msg("! Section of upgrade [%s] not exist!", m_id.c_str());
+ #endif
+ }
+diff --git a/src/xrGame/level_path_manager_inline.h b/src/xrGame/level_path_manager_inline.h
+index b342ab3c6a2291a85274ef9d8c50b450d1f3ce67..0be2f60b55a9075e6aabe95af31a010cc53b97fb 100644
+--- a/src/xrGame/level_path_manager_inline.h
++++ b/src/xrGame/level_path_manager_inline.h
+@@ -9,6 +9,8 @@
+ #pragma once
+ 
+ #include "xrEngine/profiler.h"
++#include "xrEngine/Stats.h"
++#include <chrono>
+ 
+ #define TEMPLATE_SPECIALIZATION \
+     template <typename _VertexEvaluator, typename _vertex_id_type, typename _index_type>
+@@ -34,7 +36,14 @@ IC void CLevelManagerTemplate::build_path(const _vertex_id_type start_vertex_id,
+ 
+     THROW(ai().level_graph().valid_vertex_id(start_vertex_id) && ai().level_graph().valid_vertex_id(dest_vertex_id));
+ 
++    const auto path_start = std::chrono::steady_clock::now();
++    PerformanceMetrics::BeginLevelPathSearch(this->m_object ? this->m_object->object().ID() : 0);
+     inherited::build_path(start_vertex_id, dest_vertex_id);
++    PerformanceMetrics::EndLevelPathSearch();
++    const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(
++        std::chrono::steady_clock::now() - path_start).count();
++    PerformanceMetrics::RecordPathAttempt(
++        PerformanceMetrics::EPathStage::Level, static_cast<std::uint64_t>(elapsed), this->failed());
+ 
+ #ifdef DEBUG
+     if (this->failed())
+diff --git a/src/xrGame/map_location.cpp b/src/xrGame/map_location.cpp
+index 9ee87cd0dd23f085f02ba7d0817a628305014ad0..52b5219626255cabecf0450f4cffb406ee5ae92c 100644
+--- a/src/xrGame/map_location.cpp
++++ b/src/xrGame/map_location.cpp
+@@ -468,12 +468,11 @@ void CMapLocation::UpdateSpot(CUICustomMap* map, CMapSpot* sp)
+ 
+         map_point_path.clear();
+ 
+-        VERIFY(Actor());
+         bool res = false;
+         if (g_actor)
+         {
+-            GraphEngineSpace::CGameVertexParams params(Actor()->locations().vertex_types(), flt_max);
+-            res = ai().graph_engine().search(ai().game_graph(), Actor()->ai_location().game_vertex_id(),
++            GraphEngineSpace::CGameVertexParams params(g_actor->locations().vertex_types(), flt_max);
++            res = ai().graph_engine().search(ai().game_graph(), g_actor->ai_location().game_vertex_id(),
+                 dest_graph_id, &map_point_path, params);
+         }
+ 
+diff --git a/src/xrGame/saved_game_wrapper.cpp b/src/xrGame/saved_game_wrapper.cpp
+index a4b5c310eb40d60372caa87b70ab0bb6bc5f0424..cca7a1cec3b23532f849cc125c86590671460030 100644
+--- a/src/xrGame/saved_game_wrapper.cpp
++++ b/src/xrGame/saved_game_wrapper.cpp
+@@ -72,7 +72,7 @@ CSavedGameWrapper::CSavedGameWrapper(LPCSTR saved_game_name)
+     R_ASSERT3(FS.exist(file_name), "There is no saved game ", saved_game_name);
+ 
+     IReader* stream = FS.r_open(file_name);
+-    if (!valid_saved_game(*stream))
++    if (stream->length() < 3 * sizeof(u32) || !valid_saved_game(*stream))
+     {
+         FS.r_close(stream);
+         CALifeTimeManager time_manager(alife_section);
+@@ -84,10 +84,23 @@ CSavedGameWrapper::CSavedGameWrapper(LPCSTR saved_game_name)
+     }
+ 
+     u32 source_count = stream->r_u32();
+-    void* source_data = xr_malloc(source_count);
+-    rtc_decompress(source_data, source_count, stream->pointer(), stream->length() - 3 * sizeof(u32));
++    void* source_data = source_count ? xr_malloc(source_count) : nullptr;
++    const size_t decoded_size = source_count ? rtc_decompress(
++        source_data, source_count, stream->pointer(), stream->length() - 3 * sizeof(u32)) : 0;
+     FS.r_close(stream);
+ 
++    if (!source_count || decoded_size != source_count)
++    {
++        Msg("! Cannot decompress saved game '%s'", file_name);
++        xr_free(source_data);
++        CALifeTimeManager time_manager(alife_section);
++        m_game_time = time_manager.game_time();
++        m_actor_health = 1.f;
++        m_level_id = _LEVEL_ID(-1);
++        m_level_name = "";
++        return;
++    }
++
+     IReader reader(source_data, source_count);
+ 
+     {
+diff --git a/src/xrGame/sound_player.cpp b/src/xrGame/sound_player.cpp
+index 8d5ed470271f517eb77d314ff0163e8c3eb119fb..44921ec3a993ce90bf20e5056f275647e307b964 100644
+--- a/src/xrGame/sound_player.cpp
++++ b/src/xrGame/sound_player.cpp
+@@ -168,8 +168,12 @@ void CSoundPlayer::play(
+     if ((*I).second.second->m_sounds.empty())
+     {
+ #ifdef DEBUG
+-        Msg("- There are no sounds in sound collection \"%s\" with internal type %d (sound_script = %d)",
+-            sound.m_sound_prefix.c_str(), internal_type, StalkerSpace::eStalkerSoundScript);
++        if (!sound.m_empty_warning_reported)
++        {
++            sound.m_empty_warning_reported = true;
++            Msg("- There are no sounds in sound collection \"%s\" with internal type %d (sound_script = %d)",
++                sound.m_sound_prefix.c_str(), internal_type, StalkerSpace::eStalkerSoundScript);
++        }
+ #endif
+         return;
+     }
+diff --git a/src/xrGame/sound_player.h b/src/xrGame/sound_player.h
+index ba25b9d84e2eb79b653aaf3f9b25ee61e8ff73b5..eb2038688415fb02785e0f2e089b1816ad4d02bf 100644
+--- a/src/xrGame/sound_player.h
++++ b/src/xrGame/sound_player.h
+@@ -50,6 +50,9 @@ public:
+     struct CSoundCollectionParamsFull : public CSoundParams, public CSoundCollectionParams
+     {
+         CSound_UserDataPtr m_data;
++#ifdef DEBUG
++        bool m_empty_warning_reported = false;
++#endif
+     };
+ 
+     struct CSoundCollection : public CRandom32
+diff --git a/src/xrGame/tests/explosion_recovery_test.cpp b/src/xrGame/tests/explosion_recovery_test.cpp
+new file mode 100644
+--- /dev/null
++++ b/src/xrGame/tests/explosion_recovery_test.cpp
+@@ -0,0 +1,51 @@
++#include "xrGame/explosion_direction.h"
++#include "xrCore/_compressed_normal.h"
++
++#include <cmath>
++#include <cstdio>
++#include <limits>
++
++int main()
++{
++    int failures = 0;
++    const Fvector origin = {0.f, 0.f, 0.f};
++    const auto test = [&](const char* name, Fvector position, float factor, Fvector expected)
++    {
++        const Fvector result = explosion_direction(position, origin, factor);
++        if (!_valid(result) || std::fabs(result.x - expected.x) > 0.0001f ||
++            std::fabs(result.y - expected.y) > 0.0001f || std::fabs(result.z - expected.z) > 0.0001f)
++        {
++            std::printf("FAIL %s: (%g, %g, %g)\n", name, result.x, result.y, result.z);
++            ++failures;
++        }
++        pvCompress(result);
++    };
++
++    test("target below grenade", {0.f, -2.f, 0.f}, 1.2f, {0.f, 1.f, 0.f});
++    test("diagonal", {3.f, -4.f, 0.f}, 1.2f, {0.8320503f, 0.5547002f, 0.f});
++    test("no upward force", {0.f, 0.f, -2.f}, 0.f, {0.f, 0.f, -1.f});
++    test("zero distance", origin, 0.f, origin);
++    test("cancelled direction", {0.f, -1.f, 0.f}, 1.f, origin);
++
++#if defined(DEBUG) && defined(XRAY_CONTINUE_RECOVERABLE_ASSERTS)
++    const Fvector invalid = {std::numeric_limits<float>::quiet_NaN(), 0.f, 0.f};
++    if (pvCompress(invalid) != 0 || pvCompress(invalid) != 0)
++    {
++        std::printf("FAIL invalid direction recovery\n");
++        ++failures;
++    }
++
++    int cures = 0;
++    R_ASSERT1_CURE(false, ++cures);
++    R_ASSERT2_CURE(false, "second", ++cures);
++    R_ASSERT3_CURE(false, "third", "argument", ++cures);
++    R_ASSERT4_CURE(false, ++cures, "fourth", "argument one", "argument two");
++    R_ASSERT1_CURE(true, ++cures);
++    if (cures != 4)
++    {
++        std::printf("FAIL recovery count: %d\n", cures);
++        ++failures;
++    }
++#endif
++    return failures ? 1 : 0;
++}
+diff --git a/src/xrGame/ui/UIActorMenu_action.cpp b/src/xrGame/ui/UIActorMenu_action.cpp
+index 01f141dd4691287949252c868d8e754b7bd37849..247e4ccca703efd188a9b24e0ad2c985e92fe79d 100644
+--- a/src/xrGame/ui/UIActorMenu_action.cpp
++++ b/src/xrGame/ui/UIActorMenu_action.cpp
+@@ -248,15 +248,17 @@ bool CUIActorMenu::OnItemDbClick(CUICellItem* itm)
+             break;
+         }
+         PIItem iitem_to_place = static_cast<PIItem>(itm->m_pData);
+-        if (!m_pActorInvOwner->inventory().SlotIsPersistent(iitem_to_place->BaseSlot())
+-            && m_pActorInvOwner->inventory().ItemFromSlot(iitem_to_place->BaseSlot()) == iitem_to_place)
++        const u16 base_slot = iitem_to_place->BaseSlot();
++        if (base_slot != NO_ACTIVE_SLOT &&
++            !m_pActorInvOwner->inventory().SlotIsPersistent(base_slot) &&
++            m_pActorInvOwner->inventory().ItemFromSlot(base_slot) == iitem_to_place)
+         {
+             ToBag(itm, false);
+         }
+-        else if (!ToSlot(itm, false, iitem_to_place->BaseSlot()))
++        else if (!ToSlot(itm, false, base_slot))
+         {
+             if (!ToBelt(itm, false))
+-                ToSlot(itm, true, iitem_to_place->BaseSlot());
++                ToSlot(itm, true, base_slot);
+         }
+         break;
+     }
+@@ -387,6 +389,13 @@ bool CUIActorMenu::OnMouseAction(float x, float y, EUIMessages mouse_action)
+ 
+ bool CUIActorMenu::OnKeyboardAction(int dik, EUIMessages keyboard_action)
+ {
++    if (m_currMenuMode == mmDeadBodySearch && IsBinded(kUSE, dik))
++    {
++        if (WINDOW_KEY_PRESSED == keyboard_action)
++            HideDialog();
++        return true;
++    }
++
+     InfoCurItem(NULL);
+ 
+     if (inherited::OnKeyboardAction(dik, keyboard_action))
+diff --git a/src/xrGame/ui/UIMainIngameWnd.cpp b/src/xrGame/ui/UIMainIngameWnd.cpp
+index c347b8158416ee42e651482cf08ec6019701dc26..9ac777ecad54e393547155c1ebd1479bb1521ea1 100644
+--- a/src/xrGame/ui/UIMainIngameWnd.cpp
++++ b/src/xrGame/ui/UIMainIngameWnd.cpp
+@@ -295,7 +295,6 @@ void CUIMainIngameWnd::Update()
+ 
+     const auto actor = smart_cast<CActor*>(Level().CurrentViewEntity());
+ 
+-    UIZoneMap->Update(actor);
+     UpdateMotionIcon(actor);
+ 
+     if (!actor)
+diff --git a/src/xrGame/ui/UIMap.cpp b/src/xrGame/ui/UIMap.cpp
+index d549b103611be3600906ee3e213ecc9a004086c2..205db2c43d1fdafe9f865a18779e8678db396d8b 100644
+--- a/src/xrGame/ui/UIMap.cpp
++++ b/src/xrGame/ui/UIMap.cpp
+@@ -1,4 +1,5 @@
+ #include "StdAfx.h"
++#include <cstring>
+ #include "Level.h"
+ #include "map_location.h"
+ #include "map_manager.h"
+@@ -519,8 +520,25 @@ void CUILevelMap::UpdateSpots()
+     auto it_e = ls.end();
+ 
+     for (u32 idx = 0; it != it_e; ++it, ++idx)
++    {
++        const shared_str& spot_type = it->spot_type;
++        const bool is_faction_npc_spot = 0 == std::strncmp(
++            spot_type.c_str(), "alife_presentation_faction_", sizeof("alife_presentation_faction_") - 1);
++        if (is_faction_npc_spot ||
++            spot_type == "debug_stalker" ||
++            spot_type == "alife_presentation_squad_friend" ||
++            spot_type == "alife_presentation_squad_neutral" ||
++            spot_type == "alife_presentation_squad_enemy" ||
++            spot_type == "alife_presentation_squad_monster" ||
++            spot_type == "alife_presentation_squad_attack_point" ||
++            spot_type == "alife_presentation_enemy_squad_attack_point" ||
++            spot_type == "alife_presentation_neutral_squad_attack_point" ||
++            spot_type == "alife_presentation_friend_squad_attack_point")
++            continue;
++
+         if ((*it).actual && MapName() == (*it).location->GetLevelName())
+             (*it).location->UpdateLevelMap(this);
++    }
+ }
+ 
+ Frect CUILevelMap::CalcWndRectOnGlobal()
+diff --git a/src/xrGame/xrServer_updates_compressor.cpp b/src/xrGame/xrServer_updates_compressor.cpp
+index c6a935e88bad7921771e078c1d781fc2ad4899a0..3efd4a2a7199cf45570b161e817638ca946bfdf8 100644
+--- a/src/xrGame/xrServer_updates_compressor.cpp
++++ b/src/xrGame/xrServer_updates_compressor.cpp
+@@ -2,6 +2,7 @@
+ #include "Level.h"
+ #include "xrServer_updates_compressor.h"
+ #include "xrCore/Compression/ppmd_compressor.h"
++#include "xrCore/Compression/lzo_compressor.h"
+ #include "Common/object_broker.h"
+ #include "xrMessages.h"
+ 
+@@ -48,6 +49,12 @@ u16 last_updates_cache::add_update(u16 const entity_id, NET_Packet const& update
+     return tmp_entity->first.m_eq_count;
+ }
+ 
++void last_updates_cache::reset_update_counts()
++{
++    for (u32 i = 0; i < cache_entities_size; ++i)
++        m_cache[i].first.m_eq_count = 0;
++}
++
+ u16 last_updates_cache::get_last_equpdates(u16 const entity_id, NET_Packet const& update)
+ {
+     last_update_t* tmp_entity = search_entity(entity_id);
+@@ -96,6 +103,7 @@ last_updates_cache::last_update_t* last_updates_cache::search_most_expired(
+ 
+ server_updates_compressor::server_updates_compressor()
+ {
++    m_compression_failed = false;
+     const u32 need_to_reserve = (start_compress_buffer_size / sizeof(m_acc_buff.B.data)) + 1;
+     m_ready_for_send.reserve(need_to_reserve);
+     for (u32 i = 0; i < need_to_reserve; ++i)
+@@ -149,6 +157,7 @@ void server_updates_compressor::deinit_compression()
+ void server_updates_compressor::begin_updates()
+ {
+     m_current_update = 0;
++    m_compression_failed = false;
+     if (g_sv_traffic_optimization_level.test(eto_ppmd_compression | eto_lzo_compression))
+     {
+         m_ready_for_send.front()->w_begin(M_COMPRESSED_UPDATE_OBJECTS);
+@@ -193,6 +202,9 @@ NET_Packet* server_updates_compressor::goto_next_dest()
+ 
+ void server_updates_compressor::flush_accumulative_buffer()
+ {
++    if (m_compression_failed)
++        return;
++
+     NET_Packet* dst_packet = get_current_dest();
+     if (g_sv_traffic_optimization_level.test(eto_ppmd_compression | eto_lzo_compression))
+     {
+@@ -207,14 +219,41 @@ void server_updates_compressor::flush_accumulative_buffer()
+         {
+             R_ASSERT(m_lzo_dictionary.data);
+             m_compress_buf.B.count = sizeof(m_compress_buf.B.data);
+-            lzo_compress_dict(m_acc_buff.B.data, m_acc_buff.B.count, m_compress_buf.B.data, m_compress_buf.B.count,
+-                m_lzo_working_memory, m_lzo_dictionary.data, m_lzo_dictionary.size);
++
++            const int lzo_result = lzo_compress_dict(
++                m_acc_buff.B.data,
++                m_acc_buff.B.count,
++                m_compress_buf.B.data,
++                m_compress_buf.B.count,
++                m_lzo_working_memory,
++                m_lzo_dictionary.data,
++                m_lzo_dictionary.size
++            );
++
++            if (lzo_result != LZO_CODEC_OK ||
++                !m_compress_buf.B.count ||
++                m_compress_buf.B.count > sizeof(m_compress_buf.B.data))
++            {
++                m_compression_failed = true;
++                CompressStats.End();
++                Msg("! LZO update compression failed. Error code: %d", lzo_result);
++                return;
++            }
+         }
+         else
+         {
+             NODEFAULT;
+         }
+         CompressStats.End();
++
++        if (g_sv_traffic_optimization_level.test(eto_ppmd_compression) &&
++            m_compress_buf.B.count == 0)
++        {
++            m_compression_failed = true;
++            Msg("! PPMD update compression failed; dropping this update cycle");
++            return;
++        }
++
+         //(sizeof(u16)*2 + 1) ::= w_begin(2) + compress_type(1) + zero_end(2)
+         if (dst_packet->w_tell() + m_compress_buf.B.count + (sizeof(u16) * 2 + 1) < sizeof(dst_packet->B.data))
+         {
+@@ -241,6 +280,9 @@ void server_updates_compressor::flush_accumulative_buffer()
+ 
+ void server_updates_compressor::write_update_for(u16 const enity, NET_Packet& update)
+ {
++    if (m_compression_failed)
++        return;
++
+     if (g_sv_traffic_optimization_level.test(eto_last_change))
+     {
+         // if (m_updates_cache.get_last_equpdates(enity, update) >= max_eq_packets)
+@@ -253,6 +295,8 @@ void server_updates_compressor::write_update_for(u16 const enity, NET_Packet& up
+     if (m_acc_buff.w_tell() + update.w_tell() + (sizeof(u16) * 2 + 1) >= sizeof(m_acc_buff.B.data))
+     {
+         flush_accumulative_buffer();
++        if (m_compression_failed)
++            return;
+     }
+     m_acc_buff.w(update.B.data, update.B.count);
+ }
+@@ -260,9 +304,33 @@ void server_updates_compressor::write_update_for(u16 const enity, NET_Packet& up
+ void server_updates_compressor::end_updates(
+     send_ready_updates_t::const_iterator& b, send_ready_updates_t::const_iterator& e)
+ {
++    if (m_compression_failed)
++    {
++        m_updates_cache.reset_update_counts();
++
++        for (NET_Packet* packet : m_ready_for_send)
++            packet->B.count = 0;
++
++        b = m_ready_for_send.begin();
++        e = m_ready_for_send.begin();
++        return;
++    }
++
+     if (m_acc_buff.w_tell() > 2)
+         flush_accumulative_buffer();
+ 
++    if (m_compression_failed)
++    {
++        m_updates_cache.reset_update_counts();
++
++        for (NET_Packet* packet : m_ready_for_send)
++            packet->B.count = 0;
++
++        b = m_ready_for_send.begin();
++        e = m_ready_for_send.begin();
++        return;
++    }
++
+     if (g_sv_traffic_optimization_level.test(eto_ppmd_compression | eto_lzo_compression))
+     {
+         get_current_dest()->w_u16(0);
+diff --git a/src/xrGame/xrServer_updates_compressor.h b/src/xrGame/xrServer_updates_compressor.h
+index b23494510d7aba526b65740f09374237ecc5c716..ad58c1e041c3f752f8f5181b0e50b029a1b8cd5e 100644
+--- a/src/xrGame/xrServer_updates_compressor.h
++++ b/src/xrGame/xrServer_updates_compressor.h
+@@ -23,6 +23,7 @@ public:
+     ~last_updates_cache(){};
+ 
+     u16 add_update(u16 const entity_id, NET_Packet const& update);
++    void reset_update_counts();
+     u16 get_last_equpdates(u16 const entity_id, NET_Packet const& update);
+ 
+ private:
+@@ -60,6 +61,7 @@ private:
+ 
+     send_ready_updates_t m_ready_for_send;
+     send_ready_updates_t::size_type m_current_update;
++    bool m_compression_failed;
+ 
+     compression::ppmd_trained_stream* m_trained_stream;
+     compression::lzo_dictionary_buffer m_lzo_dictionary;
+diff --git a/src/xrNetServer/NET_Common.cpp b/src/xrNetServer/NET_Common.cpp
+index 4bc746e0b98a8683e24e5c5acca53ce3ea335c65..ff41601d4e4b379ea79b205a09e54daae80d0a59 100644
+--- a/src/xrNetServer/NET_Common.cpp
++++ b/src/xrNetServer/NET_Common.cpp
+@@ -70,40 +70,53 @@ MultipacketSender::~MultipacketSender()
+     xr_delete(_buf_cs);
+ }
+ 
++
+ void MultipacketSender::SendPacket(const void* packet_data, u32 packet_sz, u32 flags, u32 timeout)
+ {
++    if (!packet_data || !packet_sz ||
++        packet_sz > u16(-1) ||
++        packet_sz + sizeof(u16) >= NET_PacketSizeLimit)
++    {
++        Msg("! MultipacketSender: invalid packet size [%u]", packet_sz);
++        return;
++    }
++
+     _buf_cs->Enter();
+ #if defined(XR_PLATFORM_WINDOWS)
+-    //PrintParsedPacket("-- LL Sending:", 1, packet_data, packet_sz);
+ 
+     Buffer* buf = &_buf;
+ 
+     switch (psNET_GuaranteedPacketMode)
+     {
+     case NET_GUARANTEEDPACKET_IGNORE:
+-    {
+         flags &= ~DPNSEND_GUARANTEED;
+-    }
+         break;
+ 
+     case NET_GUARANTEEDPACKET_SEPARATE:
+-    {
+         if (flags & DPNSEND_GUARANTEED)
+             buf = &_gbuf;
+-    }
+         break;
+     }
+ 
+-    u32 old_flags = buf->last_flags & ~DPNSEND_IMMEDIATELLY;
+-    u32 new_flags = flags & (~DPNSEND_IMMEDIATELLY);
++    const u32 old_flags = buf->last_flags & ~DPNSEND_IMMEDIATELLY;
++    const u32 new_flags = flags & ~DPNSEND_IMMEDIATELLY;
+ 
+-    if ((buf->buffer.B.count + packet_sz + sizeof(u16) >= NET_PacketSizeLimit) || (old_flags != new_flags) ||
++    if ((buf->buffer.B.count + packet_sz + sizeof(u16) >= NET_PacketSizeLimit) ||
++        (old_flags != new_flags) ||
+         (flags & DPNSEND_IMMEDIATELLY))
+     {
+         _FlushSendBuffer(timeout, buf);
+     }
+ 
+-    buf->buffer.w_u16((u16)packet_sz);
++    // Recheck after flushing. The packet must fit into NET_Packet.
++    if (buf->buffer.B.count + packet_sz + sizeof(u16) >= NET_PacketSizeLimit)
++    {
++        Msg("! MultipacketSender: packet does not fit into buffer [%u]", packet_sz);
++        _buf_cs->Leave();
++        return;
++    }
++
++    buf->buffer.w_u16(static_cast<u16>(packet_sz));
+     buf->buffer.w(packet_data, packet_sz);
+ 
+     if (flags & DPNSEND_IMMEDIATELLY)
+@@ -114,6 +127,7 @@ void MultipacketSender::SendPacket(const void* packet_data, u32 packet_sz, u32 f
+     _buf_cs->Leave();
+ }
+ 
++
+ //------------------------------------------------------------------------------
+ 
+ void MultipacketSender::FlushSendBuffer(u32 timeout)
+@@ -128,116 +142,227 @@ void MultipacketSender::FlushSendBuffer(u32 timeout)
+ 
+ //------------------------------------------------------------------------------
+ 
++
+ void MultipacketSender::_FlushSendBuffer(u32 timeout, Buffer* buf)
+ {
+     // expected to be called between '_buf_cs' enter/leave
+ 
+-    if (buf->buffer.B.count)
++    if (!buf || !buf->buffer.B.count)
++        return;
++
++    const u32 unpacked_size = buf->buffer.B.count;
++
++    if (unpacked_size >= NET_PacketSizeLimit ||
++        unpacked_size > u16(-1))
+     {
+-        // compress data
++        Msg("! MultipacketSender: invalid buffered size [%u]", unpacked_size);
++        buf->buffer.B.count = 0;
++        return;
++    }
++
++    u8 packet_data[MaxMultipacketSize]{};
+ 
+-        unsigned comp_sz = Compressor.compressed_size(buf->buffer.B.count);
+-        u8 packet_data[MaxMultipacketSize];
+-        MultipacketHeader* header = (MultipacketHeader*)packet_data;
++    const u32 destination_capacity =
++        sizeof(packet_data) - sizeof(MultipacketHeader);
+ 
+-        R_ASSERT(comp_sz < sizeof(packet_data) - sizeof(MultipacketHeader));
+-        R_ASSERT(comp_sz < 65535);
++    const u16 maximum_compressed_size =
++        Compressor.compressed_size(unpacked_size);
+ 
+-        comp_sz = Compressor.Compress(packet_data + sizeof(MultipacketHeader),
+-            sizeof(packet_data) - sizeof(MultipacketHeader), buf->buffer.B.data, buf->buffer.B.count);
++    if (!maximum_compressed_size ||
++        maximum_compressed_size > destination_capacity)
++    {
++        Msg("! MultipacketSender: invalid compression bound [%u]",
++            maximum_compressed_size);
++        buf->buffer.B.count = 0;
++        return;
++    }
+ 
+-        header->tag = NET_TAG_MERGED;
+-        header->unpacked_size = (u16)buf->buffer.B.count;
++    const u32 compressed_size = Compressor.Compress(
++        packet_data + sizeof(MultipacketHeader),
++        destination_capacity,
++        buf->buffer.B.data,
++        unpacked_size
++    );
+ 
+-        // dump/log if needed
++    if (!compressed_size ||
++        compressed_size > destination_capacity)
++    {
++        Msg("! MultipacketSender: compression failed");
++        buf->buffer.B.count = 0;
++        return;
++    }
++
++    MultipacketHeader header{};
++    header.tag = NET_TAG_MERGED;
++    header.unpacked_size = static_cast<u16>(unpacked_size);
++
++    CopyMemory(packet_data, &header, sizeof(header));
+ 
+ #if NET_LOG_PACKETS
+-        Msg("# send %smulti-packet %u    flags= %08X", (buf->last_flags & DPNSEND_IMMEDIATELLY) ? "IMMEDIATE " : "",
+-            buf->buffer.B.count, buf->last_flags);
+-#endif // NET_LOG_PACKETS
++    Msg("# send multi-packet %u flags=%08X",
++        unpacked_size, buf->last_flags);
++#endif
+ 
+-        if (strstr(Core.Params, "-dump_traffic"))
+-        {
+-            static bool first_time = true;
+-            FILE* dump = fopen("raw-out-traffic.bins", (first_time) ? "wb" : "ab");
++    if (strstr(Core.Params, "-dump_traffic"))
++    {
++        static bool first_time = true;
++        FILE* dump = fopen("raw-out-traffic.bins", first_time ? "wb" : "ab");
+ 
++        if (dump)
++        {
+             if (first_time)
+             {
+                 fwrite("BINS", 4, 1, dump);
+                 first_time = false;
+             }
+ 
+-            u16 sz = u16(buf->buffer.B.count);
+-
+-            fwrite(&sz, sizeof(u16), 1, dump);
+-            fwrite(buf->buffer.B.data, buf->buffer.B.count, 1, dump);
++            const u16 size = static_cast<u16>(unpacked_size);
++            fwrite(&size, sizeof(size), 1, dump);
++            fwrite(buf->buffer.B.data, unpacked_size, 1, dump);
+             fclose(dump);
+         }
++    }
+ 
+-        // do send
++    _SendTo_LL(
++        packet_data,
++        compressed_size + sizeof(MultipacketHeader),
++        buf->last_flags,
++        timeout
++    );
+ 
+-        _SendTo_LL(packet_data, comp_sz + sizeof(MultipacketHeader), buf->last_flags, timeout);
+-        buf->buffer.B.count = 0;
+-    } // if buffer not empty
++    buf->buffer.B.count = 0;
+ }
+ 
++
+ //------------------------------------------------------------------------------
+ 
+-void MultipacketReciever::RecievePacket(const void* packet_data, u32 packet_sz, u32 param)
++
++void MultipacketReciever::RecievePacket(
++    const void* packet_data, u32 packet_sz, u32 param)
+ {
+-    MultipacketHeader* header = (MultipacketHeader*)packet_data;
+-    u8 data[MaxMultipacketSize];
++    if (!packet_data ||
++        packet_sz <= sizeof(MultipacketHeader) ||
++        packet_sz > u16(-1))
++    {
++        return;
++    }
++
++    MultipacketHeader header{};
++    CopyMemory(&header, packet_data, sizeof(header));
+ 
+-    if (header->tag != NET_TAG_MERGED && header->tag != NET_TAG_NONMERGED)
++    if (header.tag != NET_TAG_MERGED &&
++        header.tag != NET_TAG_NONMERGED)
++    {
+         return;
++    }
++
++    if (!header.unpacked_size ||
++        header.unpacked_size >= NET_PacketSizeLimit ||
++        header.unpacked_size > MaxMultipacketSize)
++    {
++        return;
++    }
++
++    u8 data[MaxMultipacketSize]{};
++
++    const auto* compressed_data =
++        static_cast<const u8*>(packet_data) + sizeof(MultipacketHeader);
+ 
+-    Compressor.Decompress(
+-        data, sizeof(data), (u8*)packet_data + sizeof(MultipacketHeader), packet_sz - sizeof(MultipacketHeader));
++    const u32 compressed_size =
++        packet_sz - sizeof(MultipacketHeader);
++
++    const u32 actual_size = Compressor.Decompress(
++        data,
++        sizeof(data),
++        const_cast<u8*>(compressed_data),
++        compressed_size
++    );
++
++    if (!actual_size || actual_size != header.unpacked_size)
++    {
++        Msg("! MultipacketReciever: invalid decompressed size [%u, expected %u]",
++            actual_size, header.unpacked_size);
++        return;
++    }
+ 
+ #if NET_LOG_PACKETS
+     Msg("# receive multi-packet %u", packet_sz);
+ #endif
+ 
+-    if (strstr(Core.Params, "-dump_traffic"))
++    // Validate the complete payload before dispatching any inner packet.
++    const bool is_multi_packet = header.tag == NET_TAG_MERGED;
++
++    if (!is_multi_packet)
+     {
+-        static bool first_time = true;
+-        FILE* dump = fopen("raw-in-traffic.bins", (first_time) ? "wb" : "ab");
++        // A non-merged payload represents exactly one packet.
++        if (actual_size >= NET_PacketSizeLimit)
++            return;
++
++        _Recieve(data, actual_size, param);
++    }
++    else
++    {
++        u32 offset = 0;
++        u32 packet_count = 0;
+ 
+-        if (first_time)
++        // First pass: validate all length prefixes and payload boundaries.
++        while (offset < actual_size)
+         {
+-            fwrite("BINS", 4, 1, dump);
+-            first_time = false;
+-        }
++            if (actual_size - offset < sizeof(u16))
++                return;
+ 
+-        u16 sz = header->unpacked_size;
++            u16 inner_size = 0;
++            CopyMemory(&inner_size, data + offset, sizeof(inner_size));
++            offset += sizeof(u16);
+ 
+-        fwrite(&sz, sizeof(u16), 1, dump);
+-        fwrite(data, header->unpacked_size, 1, dump);
+-        fclose(dump);
+-    }
++            if (!inner_size || inner_size > actual_size - offset)
++                return;
++
++            offset += inner_size;
++            ++packet_count;
++        }
+ 
+-    bool is_multi_packet = header->tag == NET_TAG_MERGED;
+-    u32 processed_sz = 0;
+-    u8* dat = data;
++        if (offset != actual_size || !packet_count)
++            return;
+ 
+-    while (processed_sz < header->unpacked_size)
+-    {
+-        u32 size = is_multi_packet ? u32(*(u16*)dat) : header->unpacked_size;
++        // Second pass: dispatch only after the entire payload is validated.
++        offset = 0;
+ 
+-        if (is_multi_packet)
+-            dat += sizeof(u16);
++        while (offset < actual_size)
++        {
++            u16 inner_size = 0;
++            CopyMemory(&inner_size, data + offset, sizeof(inner_size));
++            offset += sizeof(u16);
+ 
+ #if NET_LOG_PACKETS
+-        Msg("  packet %u", size);
++            Msg(" packet %u", inner_size);
+ #endif
+ 
+-        //PrintParsedPacket("-- LL Receiving:", 1, dat, size);
++            _Recieve(data + offset, inner_size, param);
++            offset += inner_size;
++        }
++    }
+ 
+-        _Recieve(dat, size, param);
++    if (strstr(Core.Params, "-dump_traffic"))
++    {
++        static bool first_time = true;
++        FILE* dump = fopen("raw-in-traffic.bins", first_time ? "wb" : "ab");
+ 
+-        dat += size;
+-        processed_sz += size + ((is_multi_packet) ? sizeof(u16) : 0);
++        if (dump)
++        {
++            if (first_time)
++            {
++                fwrite("BINS", 4, 1, dump);
++                first_time = false;
++            }
++
++            const u16 size = static_cast<u16>(actual_size);
++            fwrite(&size, sizeof(size), 1, dump);
++            fwrite(data, actual_size, 1, dump);
++            fclose(dump);
++        }
+     }
+ }
+ 
++
+ void XRNETSERVER_API DumpNetCompressorStats(bool brief) { Compressor.DumpStats(brief); }
+diff --git a/src/xrNetServer/NET_Compressor.cpp b/src/xrNetServer/NET_Compressor.cpp
+index 604322ef6f9e97914ce9014afb31d535379c8db3..a4fd2d254c0c9b55cfe10668c0aff617e1a64fae 100644
+--- a/src/xrNetServer/NET_Compressor.cpp
++++ b/src/xrNetServer/NET_Compressor.cpp
+@@ -7,6 +7,28 @@
+ #include "NET_Compressor.h"
+ #include "xrCore/Threading/Lock.hpp"
+ 
++namespace
++{
++class NETCompressorLockGuard
++{
++    Lock& m_lock;
++
++public:
++    explicit NETCompressorLockGuard(Lock& lock) : m_lock(lock)
++    {
++        m_lock.Enter();
++    }
++
++    ~NETCompressorLockGuard()
++    {
++        m_lock.Leave();
++    }
++
++    NETCompressorLockGuard(const NETCompressorLockGuard&) = delete;
++    NETCompressorLockGuard& operator=(const NETCompressorLockGuard&) = delete;
++};
++} // namespace
++
+ #if NET_USE_COMPRESSION
+ 
+ #if NET_USE_LZO_COMPRESSION
+@@ -289,21 +311,33 @@ void NET_Compressor::Initialize	()
+ 
+ u16 NET_Compressor::compressed_size(const u32& count) const
+ {
++    if (!count)
++        return 0;
++
+ #if NET_USE_COMPRESSION
++    u64 result = 0;
+ 
+ #if NET_USE_LZO_COMPRESSION
+-    u32 result = rtc_csize(count) + 1;
+-#else // NET_USE_LZO_COMPRESSION
+-    u32 result = 64 + (count / 8 + 1) * 10;
+-#endif // NET_USE_LZO_COMPRESSION
++    result = u64(count) + count / 64 + 19;
++#else
++    result = 64 + (u64(count) / 8 + 1) * 10;
++#endif
+ 
+-    R_ASSERT(result <= u32(u16(-1)));
++    result += 1; // packet tag
+ 
+-    return (u16)result;
++#if NET_USE_COMPRESSION_CRC
++    result += sizeof(u32);
++#endif
+ 
++    if (result > u16(-1))
++        return 0;
++
++    return static_cast<u16>(result);
+ #else
+-    return (u16)count;
+-#endif // #if NET_USE_COMPRESSION
++    if (count > u16(-1))
++        return 0;
++    return static_cast<u16>(count);
++#endif
+ }
+ 
+ XRNETSERVER_API BOOL g_net_compressor_enabled = FALSE;
+@@ -311,19 +345,26 @@ XRNETSERVER_API BOOL g_net_compressor_gather_stats = FALSE;
+ 
+ u16 NET_Compressor::Compress(u8* dest, const u32& dest_size, u8* src, const u32& count)
+ {
+-    SCompressorStats::SStatPacket* _p = nullptr;
++    if (!dest || !src || !count || count >= u16(-1))
++        return 0;
++
++#if NET_USE_COMPRESSION
++    if (dest_size < count + 1)
++        return 0;
++#else
++    if (dest_size < count)
++        return 0;
++#endif
++
+     bool b_compress_packet = (count > 36);
+     if (g_net_compressor_gather_stats && b_compress_packet)
+     {
+-        _p = m_stats.get(count);
+-        _p->hit_count += 1;
++        NETCompressorLockGuard lock(*pcs);
++        SCompressorStats::SStatPacket* packet_stats = m_stats.get(count);
++        ++packet_stats->hit_count;
+         m_stats.total_uncompressed_bytes += count;
+     }
+ 
+-    VERIFY(dest);
+-    VERIFY(src);
+-    VERIFY(count);
+-
+ #if 0 // def DEBUG
+     if (strstr(Core.Params, "-dump_traffic"))
+     {
+@@ -339,37 +380,43 @@ u16 NET_Compressor::Compress(u8* dest, const u32& dest_size, u8* src, const u32&
+ 
+ #else // !NET_USE_COMPRESSION
+ 
+-    R_ASSERT(dest_size >= compressed_size(count));
+-
+-    u32 compressed_size = count;
++    u32 encoded_block_size = count;
+     u32 offset = 1;
+ 
+ #if NET_USE_COMPRESSION_CRC
+     offset += sizeof(u32);
+-#endif // NET_USE_COMPRESSION_CRC
++#endif
+ 
+-    if (!psNET_direct_connect && g_net_compressor_enabled && b_compress_packet)
++    const u16 maximum_size = compressed_size(count);
++
++    if (maximum_size && !psNET_direct_connect && g_net_compressor_enabled &&
++        b_compress_packet && maximum_size <= dest_size && dest_size > offset)
+     {
+-        pcs->Enter();
+-        compressed_size = offset + ENCODE(dest + offset, dest_size - offset, src, count);
++        NETCompressorLockGuard lock(*pcs);
++        const u32 encoded_size = ENCODE(
++            dest + offset, dest_size - offset, src, count);
+ 
+-        if (g_net_compressor_gather_stats)
+-            m_stats.total_compressed_bytes += compressed_size;
++        if (encoded_size > 0 && encoded_size <= dest_size - offset)
++            encoded_block_size = offset + encoded_size;
+ 
+-        pcs->Leave();
++        if (g_net_compressor_gather_stats)
++        {
++            NETCompressorLockGuard lock(*pcs);
++            m_stats.total_compressed_bytes += encoded_block_size;
++        }
+     }
+ 
+-    if (compressed_size < count)
++    if (encoded_block_size < count)
+     {
+         *dest = NET_TAG_COMPRESSED;
+ 
+ #if NET_USE_COMPRESSION_CRC
+-        u32 crc = crc32(dest + offset, compressed_size);
+-        *((u32*)(dest + 1)) = crc;
+-#endif // NET_USE_COMPRESSION_CRC
++        const u32 crc = crc32(dest + offset, encoded_block_size - offset);
++        CopyMemory(dest + 1, &crc, sizeof(crc));
++#endif
+ 
+ #if NET_LOG_COMPRESSION
+-        Msg("# compress %u->%u  %02X (%08X)", count, compressed_size, *dest, *((u32*)(src + 1)));
++        Msg("# compress %u->%u  %02X (%08X)", count, encoded_block_size, *dest, *((u32*)(src + 1)));
+ #endif
+ #if NET_DUMP_COMPRESSION
+ #if NET_USE_LZO_COMPRESSION
+@@ -382,37 +429,43 @@ u16 NET_Compressor::Compress(u8* dest, const u32& dest_size, u8* src, const u32&
+             CompressionDump = fopen("net-compression.log", "w+b");
+ 
+         fprintf(CompressionDump, "%s compress %2.0f%% %u->%u\r\n", compressor_name,
+-            100.0f * float(compressed_size) / float(count), count, compressed_size);
++            100.0f * float(encoded_block_size) / float(count), count, encoded_block_size);
+ #endif // NET_DUMP_COMPRESSION
+     }
+     else
+     {
+         if (g_net_compressor_gather_stats && b_compress_packet)
+-            _p->unlucky_attempts += 1;
++        {
++            NETCompressorLockGuard lock(*pcs);
++            ++m_stats.get(count)->unlucky_attempts;
++        }
+ 
+         *dest = NET_TAG_NONCOMPRESSED;
+ 
+-        compressed_size = count + 1;
++        encoded_block_size = count + 1;
+         CopyMemory(dest + 1, src, count);
+ 
+ #if NET_LOG_COMPRESSION
+-        Msg("# compress/as-is %u->%u  %02X", count, compressed_size, *dest);
++        Msg("# compress/as-is %u->%u  %02X", count, encoded_block_size, *dest);
+ #endif
+     }
+     if (g_net_compressor_gather_stats && b_compress_packet)
+-        _p->compressed_size += compressed_size;
++    {
++        NETCompressorLockGuard lock(*pcs);
++        m_stats.get(count)->compressed_size += encoded_block_size;
++    }
+ 
+ #if 0 // def DEBUG
+     if (strstr(Core.Params, "-dump_traffic"))
+     {
+-        fwrite(dest, compressed_size, 1, CompressedTrafficDump);
++        fwrite(dest, encoded_block_size, 1, CompressedTrafficDump);
+         fflush(CompressedTrafficDump);
+     }
+ #endif // DEBUG
+ 
+ #if 0 //def DEBUG
+     u8* src_back = (u8*)xr_alloca(count);
+-    Decompress(src_back, count, dest, compressed_size);
++    Decompress(src_back, count, dest, encoded_block_size);
+     u8* I = src_back;
+     u8* E = src_back + count;
+     u8* J = src;
+@@ -422,74 +475,88 @@ u16 NET_Compressor::Compress(u8* dest, const u32& dest_size, u8* src, const u32&
+     pcs->Leave();
+ #endif // DEBUG
+ 
+-    return (u16(compressed_size));
++    return static_cast<u16>(encoded_block_size);
+ 
+ #endif // if !NET_USE_COMPRESSION
+ }
+ 
+ u16 NET_Compressor::Decompress(u8* dest, const u32& dest_size, u8* src, const u32& count)
+ {
+-    VERIFY(dest);
+-    VERIFY(src);
+-    VERIFY(count);
++    if (!dest || !src || !count || count > u16(-1))
++        return 0;
+ 
+ #if NET_LOG_COMPRESSION
+-    Msg("# decompress %u  %02X (%08X)", count, src[0], *((u32*)(src + 1)));
++    Msg("# decompress %u  %02X", count, src[0]);
+ #endif
+ 
+-#if NET_USE_COMPRESSSION
+-    if (src[0] != NET_TAG_COMPRESSED && src[0] != NET_TAG_NONCOMPRESSED)
+-    {
+-        Msg("! invalid compression-tag %02X", src[0]);
+-        DEBUG_BREAK;
+-    }
+-#endif // NET_USE_COMPRESSSION
+-
+ #if !NET_USE_COMPRESSION
+ 
+-    CopyMemory(dest, src, count);
++    if (count > dest_size)
++        return 0;
+ 
+-    return (u16(count));
++    CopyMemory(dest, src, count);
++    return static_cast<u16>(count);
+ 
+ #else
+ 
+-    if (*src != NET_TAG_COMPRESSED)
++    if (src[0] != NET_TAG_COMPRESSED && src[0] != NET_TAG_NONCOMPRESSED)
+     {
+-        if (count)
+-        {
+-            CopyMemory(dest, src + 1, count - 1);
+-            return (u16(count - 1));
+-        }
++        Msg("! invalid compression-tag %02X", src[0]);
++        return 0;
++    }
++
++    if (src[0] == NET_TAG_NONCOMPRESSED)
++    {
++        const u32 payload_size = count - 1;
++
++        if (payload_size > dest_size)
++            return 0;
+ 
+-        return (0);
++        CopyMemory(dest, src + 1, payload_size);
++        return static_cast<u16>(payload_size);
+     }
+ 
+     u32 offset = 1;
+ 
+ #if NET_USE_COMPRESSION_CRC
+     offset += sizeof(u32);
+-#endif // NET_USE_COMPRESSION_CRC
++#endif
++
++    if (count <= offset)
++        return 0;
+ 
+ #if NET_USE_COMPRESSION_CRC
+-    u32 crc = crc32(src + offset, count);
+-    //Msg("decompressed %d -> ? [0x%08x]", count, crc);
+-    if (crc != *((u32*)(src + 1)))
++    u32 stored_crc = 0;
++    CopyMemory(&stored_crc, src + 1, sizeof(stored_crc));
++
++    const u32 actual_crc = crc32(src + offset, count - offset);
++
++    if (actual_crc != stored_crc)
++    {
+         Msg("! CRC mismatch");
++        return 0;
++    }
++#endif
+ 
+-    R_ASSERT2(crc == *((u32*)(src + 1)), make_string("crc is different! (0x%08x != 0x%08x)", crc, *((u32*)(src + 1))));
+-#endif // NET_USE_COMPRESSION_CRC
++    u32 uncompressed_size = 0;
++    {
++        NETCompressorLockGuard lock(*pcs);
++        uncompressed_size = DECODE(
++            dest, dest_size, src + offset, count - offset);
++    }
+ 
+-    pcs->Enter();
+-    u32 uncompressed_size = DECODE(dest, dest_size, src + offset, count - offset);
+-    pcs->Leave();
++    if (!uncompressed_size || uncompressed_size > dest_size ||
++        uncompressed_size > u16(-1))
++        return 0;
+ 
+-    return (u16)uncompressed_size;
++    return static_cast<u16>(uncompressed_size);
+ 
+-#endif // !NET_USE_COMPRESSION
++#endif // NET_USE_COMPRESSION
+ }
+ 
+ void NET_Compressor::DumpStats(bool brief) const
+ {
++    NETCompressorLockGuard lock(*pcs);
+     auto cit = m_stats.m_packets.cbegin();
+     auto cit_e = m_stats.m_packets.cend();
+ 
