@@ -1,0 +1,61 @@
+From: OpenXRay COP macOS ARM64 project
+Subject: [PATCH] use in-tree LZO1X codec
+
+Apply to the OpenXRay source tree. This focused patch contains only the CMake
+changes required to compile the in-tree codec, remove the required LZO package
+lookup/link, and optionally register the codec test. It does not include the
+full upstream CMake files.
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -21,6 +21,18 @@
+ option(XRAY_USE_LUAJIT   "Use LuaJIT"                 ON)
+ option(XRAY_USE_ASAN     "Use AddressSanitizer"       OFF)
+ option(XRAY_ENABLE_TRACY "Enable tracy profiler"      OFF)
++option(XRAY_BUILD_LZO_TESTS "Build standalone LZO1X codec tests" OFF)
++
++if (XRAY_BUILD_LZO_TESTS)
++    enable_testing()
++    add_executable(lzo1x_codec_test
++        src/xrCore/Compression/lzo1x_decoder.cpp
++        src/xrCore/Compression/lzo1x_encoder.cpp
++        src/xrCore/Compression/tests/lzo1x_codec_test.cpp
++    )
++    target_compile_features(lzo1x_codec_test PRIVATE cxx_std_17)
++    add_test(NAME lzo1x_codec COMMAND lzo1x_codec_test)
++endif()
+ 
+ include(XRay.Build)
+ include(XRay.Packaging)
+diff --git a/cmake/XRay.Compiler.GNULike.cmake b/cmake/XRay.Compiler.GNULike.cmake
+--- a/cmake/XRay.Compiler.GNULike.cmake
++++ b/cmake/XRay.Compiler.GNULike.cmake
+@@ -147,5 +147,4 @@
+     find_package(Ogg REQUIRED)
+     find_package(Vorbis REQUIRED)
+     find_package(Theora REQUIRED)
+-    find_package(LZO REQUIRED)
+     find_package(mimalloc NAMES mimalloc2 mimalloc2.0 mimalloc)
+diff --git a/src/xrCore/CMakeLists.txt b/src/xrCore/CMakeLists.txt
+--- a/src/xrCore/CMakeLists.txt
++++ b/src/xrCore/CMakeLists.txt
+@@ -58,8 +58,12 @@
+     NAME "Compression\\lzo"
+     FILES
+     Compression/lzo_compressor.cpp
+     Compression/lzo_compressor.h
+     Compression/rt_compressor9.cpp
++    Compression/lzo1x_decoder.cpp
++    Compression/lzo1x_decoder.h
++    Compression/lzo1x_encoder.cpp
++    Compression/lzo1x_encoder.h
+     Compression/rt_compressor.cpp
+     Compression/rt_compressor.h
+ )
+@@ -462,5 +462,4 @@
+     xrMiscMath
+     $<$<STREQUAL:${MEMORY_ALLOCATOR},mimalloc>:mimalloc>
+     $<$<BOOL:${JPEG_FOUND}>:JPEG::JPEG>
+-    LZO::LZO
+ )
