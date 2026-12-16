@@ -1,4 +1,4 @@
-# S.T.A.L.K.E.R.: Call of Pripyat for macOS Apple Silicon
+# OpenXRay S.T.A.L.K.E.R.: Call of Pripyat macOS Apple Silicon
 
 An independent, modified OpenXRay engine build adapted for **S.T.A.L.K.E.R.: Call of Pripyat** on Apple Silicon Macs.
 
