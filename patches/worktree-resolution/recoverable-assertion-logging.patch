@@ -1,0 +1,52 @@
+diff --git a/src/xrCore/xrDebug.cpp b/src/xrCore/xrDebug.cpp
+--- a/src/xrCore/xrDebug.cpp
++++ b/src/xrCore/xrDebug.cpp
+@@ -48,8 +48,20 @@
+          (int)AssertionResult::abort, "Cancel" }
+ };
+ 
++#if defined(XR_PLATFORM_APPLE)
++SDL_threadID debugMainThreadId{};
++#endif
++
+ AssertionResult xrDebug::ShowMessage(pcstr title, pcstr message, bool simpleMode)
+ {
++#if defined(XR_PLATFORM_APPLE)
++    if (SDL_ThreadID() != debugMainThreadId)
++    {
++        Log("! Skipping SDL message box requested from a non-main thread");
++        return AssertionResult::abort;
++    }
++#endif
++
+ #ifdef XR_PLATFORM_WINDOWS // because Windows default Message box is fancy
+     HWND hwnd = nullptr;
+     if (windowHandler)
+@@ -303,6 +315,17 @@
+                    const char* arg1, const char* arg2)
+ {
+     return Fail(ignoreAlways, loc, expr, desc.c_str(), arg1, arg2);
++}
++
++void xrDebug::Recoverable(bool& ignoreAlways, const ErrorLocation& loc, const char* expr,
++                          const std::string& desc, const char* arg1, const char* arg2)
++{
++    Msg("! Recoverable assertion: %s (%s:%d, %s): %s", expr, loc.File, loc.Line, loc.Function, desc.c_str());
++    if (arg1)
++        Msg("!   %s", arg1);
++    if (arg2)
++        Msg("!   %s", arg2);
++    ignoreAlways = true;
+ }
+ 
+ [[noreturn]]
+@@ -695,6 +718,9 @@
+ void xrDebug::Initialize(pcstr commandLine)
+ {
+     ZoneScoped;
++#if defined(XR_PLATFORM_APPLE)
++    debugMainThreadId = SDL_ThreadID();
++#endif
+     *BugReportFile = 0;
+     OnThreadSpawn();
+     SetupExceptionHandler();

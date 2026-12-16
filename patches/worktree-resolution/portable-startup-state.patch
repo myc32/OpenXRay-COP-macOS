@@ -1,0 +1,28 @@
+diff --git a/src/xrEngine/x_ray.h b/src/xrEngine/x_ray.h
+--- a/src/xrEngine/x_ray.h
++++ b/src/xrEngine/x_ray.h
+@@ -19,9 +19,9 @@
+ {
+     SDL_Window* m_window{};
+     std::thread m_splash_thread;
+-    std::atomic_bool m_should_exit;
++    std::atomic_bool m_should_exit{false};
+ 
+-    SDL_Surface* m_surface;
++    SDL_Surface* m_surface{};
+ 
+ private:
+     std::mutex m_discord_lock;
+@@ -41,7 +41,11 @@
+ 
+ public:
+     // Other
+-    CApplication(pcstr commandLine, GameModule* game, const std::array<RendererModule*, 2>& modules);
++    CApplication(pcstr commandLine, GameModule* game, const std::array<RendererModule*, 2>& modules
++#if defined(XR_PLATFORM_APPLE) && defined(XRAY_MACOS_PORTABLE)
++        , int argc, char* const* argv
++#endif
++    );
+     ~CApplication();
+ 
+     int Run();

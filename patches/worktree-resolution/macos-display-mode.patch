@@ -1,0 +1,147 @@
+diff --git a/src/xrEngine/Device_mode.cpp b/src/xrEngine/Device_mode.cpp
+--- a/src/xrEngine/Device_mode.cpp
++++ b/src/xrEngine/Device_mode.cpp
+@@ -5,6 +5,39 @@
+ 
+ xr_vector<xr_token> vid_monitor_token;
+ xr_map<u32, xr_vector<xr_token>> vid_mode_token;
++
++#if defined(XR_PLATFORM_APPLE)
++static SDL_DisplayMode SelectFullscreenPresentationMode(const int monitorID, const u32 requestedRefresh)
++{
++    const int modeCount = SDL_GetNumDisplayModes(monitorID);
++    R_ASSERT3(modeCount > 0, "Failed to find display modes", SDL_GetError());
++
++    SDL_DisplayMode best{};
++    u64 bestPixels = 0;
++    for (int i = 0; i < modeCount; ++i)
++    {
++        SDL_DisplayMode mode{};
++        const int result = SDL_GetDisplayMode(monitorID, i, &mode);
++        R_ASSERT3(result == 0, "Failed to find specified display mode", SDL_GetError());
++        if (mode.w <= 0 || mode.h <= 0)
++            continue;
++
++        const u64 pixels = static_cast<u64>(mode.w) * static_cast<u64>(mode.h);
++        const bool preferredRefresh = requestedRefresh && mode.refresh_rate == static_cast<int>(requestedRefresh);
++        const bool bestPreferredRefresh = requestedRefresh && best.refresh_rate == static_cast<int>(requestedRefresh);
++        if (pixels > bestPixels || (pixels == bestPixels &&
++            ((preferredRefresh && !bestPreferredRefresh) ||
++                (preferredRefresh == bestPreferredRefresh && mode.refresh_rate > best.refresh_rate))))
++        {
++            best = mode;
++            bestPixels = pixels;
++        }
++    }
++
++    R_ASSERT2(bestPixels > 0, "No valid fullscreen display mode");
++    return best;
++}
++#endif
+ 
+ void FillResolutionsForMonitor(const int monitorID)
+ {
+@@ -124,9 +157,13 @@
+         SDL_SetWindowPosition(m_sdlWnd, rect.x, rect.y);
+     }
+ 
+-    if (psDeviceMode.WindowStyle != rsFullscreenBorderless)
++    if (psDeviceMode.WindowStyle != rsFullscreenBorderless
++#if defined(XR_PLATFORM_APPLE)
++        && (psDeviceMode.WindowStyle != rsFullscreen || !b_is_Ready)
++#endif
++    )
+         SDL_SetWindowSize(m_sdlWnd, psDeviceMode.Width, psDeviceMode.Height);
+-    else
++    else if (psDeviceMode.WindowStyle == rsFullscreenBorderless)
+     {
+         SDL_DisplayMode current;
+         SDL_GetCurrentDisplayMode(psDeviceMode.Monitor, &current);
+@@ -146,6 +183,28 @@
+     else if (b_is_Ready)
+     {
+         SDL_SetWindowResizable(m_sdlWnd, SDL_FALSE);
++#if defined(XR_PLATFORM_APPLE)
++        const SDL_DisplayMode mode = SelectFullscreenPresentationMode(psDeviceMode.Monitor, psDeviceMode.RefreshRate);
++        const Uint32 fullscreenFlags = SDL_GetWindowFlags(m_sdlWnd) & SDL_WINDOW_FULLSCREEN_DESKTOP;
++        const bool alreadyExclusive = fullscreenFlags == SDL_WINDOW_FULLSCREEN;
++        SDL_DisplayMode current{};
++        if (alreadyExclusive)
++        {
++            const int result = SDL_GetWindowDisplayMode(m_sdlWnd, &current);
++            R_ASSERT3(result == 0, "Failed to query fullscreen mode", SDL_GetError());
++        }
++        if (!alreadyExclusive || current.w != mode.w || current.h != mode.h ||
++            current.refresh_rate != mode.refresh_rate)
++        {
++            const int result = SDL_SetWindowDisplayMode(m_sdlWnd, &mode);
++            R_ASSERT3(result == 0, "Failed to set fullscreen display mode", SDL_GetError());
++        }
++        if (!alreadyExclusive)
++        {
++            const int result = SDL_SetWindowFullscreen(m_sdlWnd, SDL_WINDOW_FULLSCREEN);
++            R_ASSERT3(result == 0, "Failed to enter fullscreen", SDL_GetError());
++        }
++#else
+         SDL_SetWindowFullscreen(m_sdlWnd, SDL_WINDOW_FULLSCREEN);
+ 
+         SDL_DisplayMode mode;
+@@ -154,6 +213,7 @@
+         mode.h = psDeviceMode.Height;
+         mode.refresh_rate = psDeviceMode.RefreshRate;
+         SDL_SetWindowDisplayMode(m_sdlWnd, &mode);
++#endif
+     }
+ 
+     SDL_PumpEvents();
+@@ -161,8 +221,18 @@
+ 
+     ImGuiIO& io = ImGui::GetIO();
+ 
+-    io.DisplaySize = { static_cast<float>(psDeviceMode.Width), static_cast<float>(psDeviceMode.Height) };
+-    io.DisplayFramebufferScale = ImVec2{ float(dwWidth / m_rcWindowClient.w), float(dwHeight / m_rcWindowClient.h) };
++    if (m_rcWindowClient.w > 0 && m_rcWindowClient.h > 0 && dwWidth > 0 && dwHeight > 0)
++    {
++        io.DisplaySize = { static_cast<float>(m_rcWindowClient.w), static_cast<float>(m_rcWindowClient.h) };
++        io.DisplayFramebufferScale = {
++            static_cast<float>(dwWidth) / static_cast<float>(m_rcWindowClient.w),
++            static_cast<float>(dwHeight) / static_cast<float>(m_rcWindowClient.h) };
++    }
++    else
++    {
++        Msg("! Cannot update ImGui display size: window %dx%d, render %ux%u",
++            m_rcWindowClient.w, m_rcWindowClient.h, dwWidth, dwHeight);
++    }
+ }
+ 
+ void CRenderDevice::UpdateWindowRects()
+@@ -244,6 +314,14 @@
+ 
+ void CRenderDevice::OnErrorDialog(bool beforeDialog)
+ {
++#if defined(XR_PLATFORM_APPLE)
++    if (SDL_ThreadID() != m_sdlMainThreadId)
++    {
++        Msg("! Skipping SDL window changes from a non-main thread during error handling");
++        return;
++    }
++#endif
++
+     const bool restore = !beforeDialog;
+     const bool needUpdateInput = pInput && pInput->IsExclusiveMode();
+ 
+@@ -258,6 +336,14 @@
+ 
+ void CRenderDevice::OnFatalError()
+ {
++#if defined(XR_PLATFORM_APPLE)
++    if (SDL_ThreadID() != m_sdlMainThreadId)
++    {
++        Msg("! Skipping SDL window changes from a non-main thread during fatal error handling");
++        return;
++    }
++#endif
++
+     // make it sure window will hide in any way
+     SDL_SetWindowFullscreen(m_sdlWnd, SDL_FALSE);
+     SDL_SetWindowAlwaysOnTop(m_sdlWnd, SDL_FALSE);

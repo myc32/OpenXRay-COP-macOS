@@ -1,0 +1,159 @@
+diff --git a/src/xrGame/Level_input.cpp b/src/xrGame/Level_input.cpp
+--- a/src/xrGame/Level_input.cpp
++++ b/src/xrGame/Level_input.cpp
+@@ -26,14 +26,14 @@
+ 
+ #include "Include/xrRender/DebugRender.h"
+ 
+-#ifdef DEBUG
++#if defined(DEBUG) && !defined(XRAY_DISABLE_DIAGNOSTIC_UI)
+ #include "ai/monsters/basemonster/base_monster.h"
+ 
+ // Lain: add
+ #include "level_debug.h"
+ #endif
+ 
+-#ifdef DEBUG
++#if defined(DEBUG) && !defined(XRAY_DISABLE_DIAGNOSTIC_UI)
+ extern void try_change_current_entity();
+ extern void restore_actor();
+ #endif
+@@ -111,7 +111,7 @@
+ extern bool g_block_pause;
+ 
+ // Lain: added TEMP!!!
+-#ifdef DEBUG
++#if defined(DEBUG) && !defined(XRAY_DISABLE_DIAGNOSTIC_UI)
+ extern float g_separate_factor;
+ extern float g_separate_radius;
+ #endif
+@@ -151,11 +151,13 @@
+         return;
+     }
+ 
++#ifndef XRAY_DISABLE_DIAGNOSTIC_UI
+     if (_curr == kEDITOR)
+     {
+         Device.editor().SwitchToNextState();
+         return;
+     }
++#endif
+ 
+     if (g_bDisableAllInput)
+         return;
+@@ -236,7 +238,7 @@
+         FS.rescan_pathes();
+ #endif // DEBUG
+         string_path saved_game, command;
+-        strconcat(sizeof(saved_game), saved_game, Core.UserName, " - ", "quicksave");
++        strconcat(sizeof(saved_game), saved_game, "Abdul_Musaev", " - ", "quicksave");
+         if (!CSavedGameWrapper::valid_saved_game(saved_game))
+             return;
+ 
+@@ -245,7 +247,7 @@
+         return;
+     }
+ 
+-#ifndef MASTER_GOLD
++#if !defined(MASTER_GOLD) && !defined(XRAY_DISABLE_DIAGNOSTIC_UI)
+     switch (key)
+     {
+     case SDL_SCANCODE_F7:
+@@ -318,79 +320,6 @@
+         // HW.Caps.SceneMode			= (HW.Caps.SceneMode+1)%3;
+         return;
+ 
+-    case SDL_SCANCODE_F4:
+-    {
+-        if (pInput->iGetAsyncKeyState(SDL_SCANCODE_LALT))
+-            break;
+-
+-        if (pInput->iGetAsyncKeyState(SDL_SCANCODE_RALT))
+-            break;
+-
+-        bool bOk = false;
+-        u32 i = 0, j, n = Objects.o_count();
+-        if (pCurrentEntity)
+-            for (; i < n; ++i)
+-                if (Objects.o_get_by_iterator(i) == pCurrentEntity)
+-                    break;
+-        if (i < n)
+-        {
+-            j = i;
+-            bOk = false;
+-            for (++i; i < n; ++i)
+-            {
+-                CEntityAlive* tpEntityAlive = smart_cast<CEntityAlive*>(Objects.o_get_by_iterator(i));
+-                if (tpEntityAlive)
+-                {
+-                    bOk = true;
+-                    break;
+-                }
+-            }
+-            if (!bOk)
+-                for (i = 0; i < j; ++i)
+-                {
+-                    CEntityAlive* tpEntityAlive = smart_cast<CEntityAlive*>(Objects.o_get_by_iterator(i));
+-                    if (tpEntityAlive)
+-                    {
+-                        bOk = true;
+-                        break;
+-                    }
+-                }
+-            if (bOk)
+-            {
+-                IGameObject* tpObject = CurrentEntity();
+-                IGameObject* __I = Objects.o_get_by_iterator(i);
+-                IGameObject** I = &__I;
+-
+-                SetEntity(*I);
+-                if (tpObject != *I)
+-                {
+-                    CActor* pActor = smart_cast<CActor*>(tpObject);
+-                    if (pActor)
+-                        pActor->inventory().Items_SetCurrentEntityHud(false);
+-                }
+-                if (tpObject)
+-                {
+-                    Engine.Sheduler.Unregister(tpObject);
+-                    Engine.Sheduler.Register(tpObject, TRUE);
+-                };
+-                Engine.Sheduler.Unregister(*I);
+-                Engine.Sheduler.Register(*I, TRUE);
+-
+-                CActor* pActor = smart_cast<CActor*>(*I);
+-                if (pActor)
+-                {
+-                    pActor->inventory().Items_SetCurrentEntityHud(true);
+-
+-                    CHudItem* pHudItem = smart_cast<CHudItem*>(pActor->inventory().ActiveItem());
+-                    if (pHudItem)
+-                    {
+-                        pHudItem->OnStateSwitch(pHudItem->GetState(), pHudItem->GetState());
+-                    }
+-                }
+-            }
+-        }
+-        return;
+-    }
+     // Lain: added
+     case SDL_SCANCODE_F5:
+     {
+@@ -431,7 +360,7 @@
+             IR->IR_OnKeyboardPress(GetBindedAction(key));
+     }
+ 
+-#ifdef _DEBUG
++#if defined(_DEBUG) && !defined(XRAY_DISABLE_DIAGNOSTIC_UI)
+     IGameObject* obj = Level().Objects.FindObjectByName("monster");
+     if (obj)
+     {
+@@ -485,7 +414,7 @@
+         g_actor->callback(GameObject::eKeyHold)(key);
+     }
+ 
+-#ifdef DEBUG
++#if defined(DEBUG) && !defined(XRAY_DISABLE_DIAGNOSTIC_UI)
+     // Lain: added
+     if (key == SDL_SCANCODE_UP)
+     {

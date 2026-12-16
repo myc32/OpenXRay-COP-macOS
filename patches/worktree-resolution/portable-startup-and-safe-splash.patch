@@ -1,0 +1,320 @@
+diff --git a/src/xrEngine/x_ray.cpp b/src/xrEngine/x_ray.cpp
+--- a/src/xrEngine/x_ray.cpp
++++ b/src/xrEngine/x_ray.cpp
+@@ -18,6 +18,12 @@
+ #include "LightAnimLibrary.h"
+ #include "XR_IOConsole.h"
+ 
++#if defined(XR_PLATFORM_APPLE) && defined(XRAY_MACOS_PORTABLE)
++#include <SDL.h>
++#include <cstdlib>
++#include <string>
++#endif
++
+ #if defined(XR_PLATFORM_WINDOWS)
+ #include "AccessibilityShortcuts.hpp"
+ #include "Text_Console.h"
+@@ -113,7 +119,11 @@
+     ClearSkyMode = false;
+ }
+ 
+-void InitSettings()
++void InitSettings(
++#if defined(XR_PLATFORM_APPLE) && defined(XRAY_MACOS_PORTABLE)
++    int argc, char* const* argv
++#endif
++)
+ {
+     ZoneScoped;
+ 
+@@ -128,13 +138,18 @@
+     InitConfig(pSettingsOpenXRay, "openxray.ltx", false, true, true, false);
+     InitConfig(pGameIni, "game.ltx");
+ 
+-    if (strstr(Core.Params, "-shoc") || strstr(Core.Params, "-soc"))
++#if defined(XR_PLATFORM_APPLE) && defined(XRAY_MACOS_PORTABLE)
++    const auto hasOption = [&](pcstr option) { return XRay::FindPortableArgument(argc, argv, option) >= 0; };
++#else
++    const auto hasOption = [](pcstr option) { return strstr(Core.Params, option) != nullptr; };
++#endif
++    if (hasOption("-shoc") || hasOption("-soc"))
+         set_shoc_mode();
+-    else if (strstr(Core.Params, "-cs"))
++    else if (hasOption("-cs"))
+         set_cs_mode();
+-    else if (strstr(Core.Params, "-cop"))
++    else if (hasOption("-cop"))
+         set_cop_mode();
+-    else if (strstr(Core.Params, "-unlock_game_mode"))
++    else if (hasOption("-unlock_game_mode"))
+         set_free_mode();
+     else
+     {
+@@ -150,7 +165,11 @@
+     }
+ }
+ 
+-void InitConsole()
++void InitConsole(
++#if defined(XR_PLATFORM_APPLE) && defined(XRAY_MACOS_PORTABLE)
++    int argc, char* const* argv
++#endif
++)
+ {
+     ZoneScoped;
+ 
+@@ -161,12 +180,23 @@
+ 
+     Console->Initialize();
+     xr_strcpy(Console->ConfigFile, "user.ltx");
++#if defined(XR_PLATFORM_APPLE) && defined(XRAY_MACOS_PORTABLE)
++    const int configOption = XRay::FindPortableArgument(argc, argv, "-ltx");
++    if (configOption >= 0)
++    {
++        CHECK_OR_EXIT(configOption + 1 < argc && argv[configOption + 1][0] != '\0' &&
++                argv[configOption + 1][0] != '-', "Missing path after -ltx");
++        CHECK_OR_EXIT(xr_strlen(argv[configOption + 1]) < sizeof(Console->ConfigFile), "-ltx path is too long");
++        xr_strcpy(Console->ConfigFile, argv[configOption + 1]);
++    }
++#else
+     if (strstr(Core.Params, "-ltx "))
+     {
+         string64 c_name;
+         sscanf(strstr(Core.Params, "-ltx ") + strlen("-ltx "), "%[^ ] ", c_name);
+         xr_strcpy(Console->ConfigFile, c_name);
+     }
++#endif
+ }
+ 
+ void destroySettings()
+@@ -203,20 +233,29 @@
+ constexpr pcstr FRAME_MARK_APPLICATION_SHUTDOWN = "Application shutdown";
+ constexpr pcstr FRAME_MARK_APPLICATION_RUN = "Application run";
+ 
+-CApplication::CApplication(pcstr commandLine, GameModule* game, const std::array<RendererModule*, 2>& modules)
++CApplication::CApplication(pcstr commandLine, GameModule* game, const std::array<RendererModule*, 2>& modules
++#if defined(XR_PLATFORM_APPLE) && defined(XRAY_MACOS_PORTABLE)
++    , int argc, char* const* argv
++#endif
++)
+ {
+     TracySetProgramName("OpenXRay");
+     Threading::SetCurrentThreadName("Primary thread");
+     FrameMarkStart(FRAME_MARK_APPLICATION_STARTUP);
+ 
+-    if (strstr(commandLine, "-dedicated"))
++#if defined(XR_PLATFORM_APPLE) && defined(XRAY_MACOS_PORTABLE)
++    const auto hasOption = [&](pcstr option) { return XRay::FindPortableArgument(argc, argv, option) >= 0; };
++#else
++    const auto hasOption = [&](pcstr option) { return strstr(commandLine, option) != nullptr; };
++#endif
++    if (hasOption("-dedicated"))
+         GEnv.isDedicatedServer = true;
+ 
+     xrDebug::Initialize(commandLine);
+     {
+         ZoneScopedN("SDL_Init");
+         u32 flags = SDL_INIT_VIDEO;
+-        if (!strstr(commandLine, "-no_gamepad"))
++        if (!hasOption("-no_gamepad"))
+             flags |= SDL_INIT_GAMECONTROLLER;
+         R_ASSERT3(SDL_Init(flags) == 0, "Unable to initialize SDL", SDL_GetError());
+     }
+@@ -227,24 +266,86 @@
+         shortcuts.Disable();
+ #endif
+ 
+-    if (!strstr(commandLine, "-nosplash"))
+-    {
+-        const bool topmost = !strstr(commandLine, "-splashnotop");
++    if (!hasOption("-nosplash"))
++    {
++        const bool topmost = !hasOption("-splashnotop");
+         ShowSplash(topmost);
+     }
+ 
+     SDL_StopTextInput(); // It's enabled by default for some reason, we don't want it
++#if defined(XR_PLATFORM_APPLE) && defined(XRAY_MACOS_PORTABLE)
++    const bool captureInput = !hasOption("-i");
++    const auto& inputTask = TaskManager::AddTask([captureInput]
++    {
++        pInput = xr_new<CInput>(captureInput);
++    });
++#else
+     const auto& inputTask = TaskManager::AddTask([]
+     {
+         const bool captureInput = !strstr(Core.Params, "-i");
+         pInput = xr_new<CInput>(captureInput);
+     });
++#endif
+ 
+     const auto& createSoundDevicesList = TaskManager::AddTask([]
+     {
+         Engine.Sound.CreateDevicesList();
+     });
+ 
++#if defined(XR_PLATFORM_APPLE) && defined(XRAY_MACOS_PORTABLE)
++    pcstr fsArgument = nullptr;
++    pcstr appDataPath = nullptr;
++    for (int i = 1; i < argc; ++i)
++    {
++        const bool fsOption = strcmp(argv[i], "-fsltx") == 0;
++        const bool dataOption = strcmp(argv[i], "-overlaypath") == 0;
++        if (strcmp(argv[i], "-ltx") == 0)
++        {
++            if (i + 1 < argc && XRay::IsPortablePathValue(argv[i + 1]))
++                ++i;
++            continue;
++        }
++        if (!fsOption && !dataOption)
++            continue;
++        CHECK_OR_EXIT(i + 1 < argc && argv[i + 1][0] != '\0' && argv[i + 1][0] != '-',
++            make_string("Missing path after %s", argv[i]));
++        pcstr value = argv[++i];
++        if (fsOption)
++        {
++            CHECK_OR_EXIT(!fsArgument, "Multiple -fsltx arguments");
++            fsArgument = value;
++        }
++        else
++        {
++            CHECK_OR_EXIT(!appDataPath && value[0] == '/',
++                "-overlaypath requires one absolute application data path");
++            appDataPath = value;
++        }
++    }
++
++    std::string fsPath;
++    if (fsArgument && strcmp(fsArgument, "fsgame.ltx") != 0)
++    {
++        CHECK_OR_EXIT(fsArgument[0] == '/', "-fsltx requires an absolute path or fsgame.ltx");
++        fsPath = fsArgument;
++    }
++    else
++    {
++        char* basePath = SDL_GetBasePath();
++        CHECK_OR_EXIT(basePath, make_string("Cannot determine executable directory: %s", SDL_GetError()));
++        char* resolvedBase = realpath(basePath, nullptr);
++        SDL_free(basePath);
++        CHECK_OR_EXIT(resolvedBase, "Cannot resolve executable directory");
++        std::string binPath(resolvedBase);
++        free(resolvedBase);
++        const auto separator = binPath.find_last_of('/');
++        CHECK_OR_EXIT(separator != std::string::npos && binPath.substr(separator + 1) == "bin",
++            "Portable executable must be in the package bin directory");
++        fsPath = binPath.substr(0, separator) + "/game/fsgame.ltx";
++    }
++    CHECK_OR_EXIT(fsPath.size() < sizeof(string_path), "Filesystem configuration path is too long");
++    Core.Initialize("OpenXRay", commandLine, true, fsPath.c_str(), false, appDataPath, argc, argv);
++#else
+     pcstr fsltx = "-fsltx ";
+     string_path fsgame = "";
+     if (strstr(commandLine, fsltx))
+@@ -254,8 +355,13 @@
+     }
+ 
+     Core.Initialize("OpenXRay", commandLine, true, *fsgame ? fsgame : nullptr);
+-
++#endif
++
++#if defined(XR_PLATFORM_APPLE) && defined(XRAY_MACOS_PORTABLE)
++    InitSettings(argc, argv);
++#else
+     InitSettings();
++#endif
+     // Adjust player & computer name for Asian
+     if (pSettings->line_exist("string_table", "no_native_input"))
+     {
+@@ -266,7 +372,11 @@
+     Device.InitializeImGui();
+     Device.FillVideoModes();
+     TaskScheduler->Wait(inputTask);
++#if defined(XR_PLATFORM_APPLE) && defined(XRAY_MACOS_PORTABLE)
++    InitConsole(argc, argv);
++#else
+     InitConsole();
++#endif
+ 
+     Engine.Initialize(game, modules);
+     Device.Initialize();
+@@ -280,12 +390,36 @@
+     Engine.Sound.Create();
+ 
+     // ...command line for auto start
++#if defined(XR_PLATFORM_APPLE) && defined(XRAY_MACOS_PORTABLE)
++    const auto executeStartupCommand = [&](pcstr option)
++    {
++        const int index = XRay::FindPortableArgument(argc, argv, option);
++        if (index < 0 || index + 1 >= argc)
++            return;
++        std::string command(argv[index] + 1);
++        for (int i = index + 1; i < argc; ++i)
++        {
++            if (XRay::IsPortablePathOption(argv[i]))
++            {
++                if (i + 1 < argc && XRay::IsPortablePathValue(argv[i + 1]))
++                    ++i;
++                continue;
++            }
++            command += ' ';
++            command += argv[i];
++        }
++        Console->Execute(command.c_str());
++    };
++    executeStartupCommand("-start");
++    executeStartupCommand("-load");
++#else
+     pcstr startArgs = strstr(Core.Params, "-start ");
+     if (startArgs)
+         Console->Execute(startArgs + 1);
+     pcstr loadArgs = strstr(Core.Params, "-load ");
+     if (loadArgs)
+         Console->Execute(loadArgs + 1);
++#endif
+ 
+     // Initialize APP
+     const auto& createLightAnim = TaskScheduler->AddTask([]
+@@ -461,22 +595,35 @@
+         flags |= SDL_WINDOW_ALWAYS_ON_TOP;
+ 
+     m_window = SDL_CreateWindow("OpenXRay", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, m_surface->w, m_surface->h, flags);
++    if (!m_window)
++    {
++        Log("~ Couldn't create splash window:", SDL_GetError());
++        SDL_FreeSurface(m_surface);
++        m_surface = nullptr;
++        return;
++    }
++
++    SDL_Surface* windowSurface = SDL_GetWindowSurface(m_window);
++    if (!windowSurface || SDL_BlitSurface(m_surface, nullptr, windowSurface, nullptr) != 0 ||
++        SDL_UpdateWindowSurface(m_window) != 0)
++    {
++        Log("~ Couldn't draw splash image:", SDL_GetError());
++        SDL_DestroyWindow(m_window);
++        m_window = nullptr;
++        SDL_FreeSurface(m_surface);
++        m_surface = nullptr;
++        return;
++    }
++
+     SDL_ShowWindow(m_window);
+-
++    SDL_PumpEvents();
+     m_splash_thread = Threading::RunThread("Splash Thread", &CApplication::SplashProc, this);
+-    SDL_PumpEvents();
+ }
+ 
+ constexpr u32 SPLASH_FRAMERATE = 30;
+ 
+ void CApplication::SplashProc()
+ {
+-    {
+-        ZoneScopedN("Update splash image");
+-        const auto current = SDL_GetWindowSurface(m_window);
+-        SDL_BlitSurface(m_surface, nullptr, current, nullptr);
+-        SDL_UpdateWindowSurface(m_window);
+-    }
+     while (!m_should_exit.load(std::memory_order_acquire))
+     {
+         UpdateDiscordStatus();

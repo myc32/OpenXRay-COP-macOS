@@ -1,0 +1,142 @@
+diff --git a/src/Layers/xrRenderGL/glHW.cpp b/src/Layers/xrRenderGL/glHW.cpp
+--- a/src/Layers/xrRenderGL/glHW.cpp
++++ b/src/Layers/xrRenderGL/glHW.cpp
+@@ -10,6 +10,11 @@
+ namespace xray::render::RENDER_NAMESPACE
+ {
+ CHW HW;
++
++#if defined(XR_PLATFORM_APPLE)
++static bool logPresentGeometry = true;
++static unsigned presentFramesSinceReset = 0;
++#endif
+ 
+ void CALLBACK OnDebugCallback(GLenum /*source*/, GLenum /*type*/, GLuint id, GLenum severity, GLsizei /*length*/,
+     const GLchar* message, const void* /*userParam*/)
+@@ -180,6 +185,22 @@
+     Msg("* GPU OpenGL shading language version: %s", ShadingVersion);
+     Msg("* GPU OpenGL VTF units: [%d] CTI units: [%d]", iMaxVTFUnits, iMaxCTIUnits);
+ 
++    // OpenGL texture capability diagnostics
++    GLint max3DTextureSize = 0;
++    glGetIntegerv(GL_MAX_3D_TEXTURE_SIZE, &max3DTextureSize);
++
++    Msg("* ===== OPENGL TEXTURE DIAGNOSTICS =====");
++    Msg("* OpenGL 4.2: %s", GLAD_GL_VERSION_4_2 ? "YES" : "NO");
++    Msg("* ARB_texture_storage: %s", GLAD_GL_ARB_texture_storage ? "YES" : "NO");
++    Msg("* EXT_texture_storage: %s", GLAD_GL_EXT_texture_storage ? "YES" : "NO");
++    Msg("* EXT_texture_compression_s3tc: %s",
++        GLAD_GL_EXT_texture_compression_s3tc ? "YES" : "NO");
++    Msg("* EXT_texture3D: %s", GLAD_GL_EXT_texture3D ? "YES" : "NO");
++    Msg("* glTexStorage3D function: %s", glTexStorage3D ? "AVAILABLE" : "NULL");
++    Msg("* glTexStorage3DEXT function: %s", glTexStorage3DEXT ? "AVAILABLE" : "NULL");
++    Msg("* GL_MAX_3D_TEXTURE_SIZE: %d", max3DTextureSize);
++    Msg("* =====================================");
++
+ #ifdef XR_PLATFORM_WEB
+     TextureUploadUnit = u32(iMaxCTIUnits) - 1;
+     R_ASSERT2(TextureUploadUnit >= CTexture::rstVertex + CTexture::mtMaxVertexShaderTextures,
+@@ -218,10 +239,18 @@
+ {
+     ZoneScoped;
+ 
++#if defined(XR_PLATFORM_APPLE)
++    logPresentGeometry = true;
++    presentFramesSinceReset = 0;
++#endif
+     CHK_GL(glDeleteFramebuffers(1, &pFB));
+     pFB = 0;
+     UpdateViews();
+ 
++#if defined(XR_PLATFORM_APPLE)
++    // Recreating the framebuffer does not reset OpenGL's viewport.
++    CHK_GL(glViewport(0, 0, Device.dwWidth, Device.dwHeight));
++#endif
+     UpdateVSync();
+ }
+ 
+@@ -305,11 +334,84 @@
+ #if 0 // kept for historical reasons
+     RImplementation.Target->phase_flip();
+ #else
++#if defined(XR_PLATFORM_APPLE)
++    int drawableWidth = 0;
++    int drawableHeight = 0;
++    SDL_GL_GetDrawableSize(m_window, &drawableWidth, &drawableHeight);
++
++    static int lastDrawableWidth = -1;
++    static int lastDrawableHeight = -1;
++    if (presentFramesSinceReset <= 60)
++        ++presentFramesSinceReset;
++    if (logPresentGeometry || drawableWidth != lastDrawableWidth || drawableHeight != lastDrawableHeight ||
++        presentFramesSinceReset == 2 || presentFramesSinceReset == 60)
++    {
++        int windowWidth = 0;
++        int windowHeight = 0;
++        SDL_GetWindowSize(m_window, &windowWidth, &windowHeight);
++        GLint viewport[4]{};
++        GLint scissor[4]{};
++        glGetIntegerv(GL_VIEWPORT, viewport);
++        glGetIntegerv(GL_SCISSOR_BOX, scissor);
++        const auto scissorEnabled = glIsEnabled(GL_SCISSOR_TEST);
++        Msg("* DISPLAY_DIAG frame=%u render=%ux%u window=%dx%d drawable=%dx%d flags=0x%x "
++            "viewport=%d,%d,%d,%d scissor=%d:%d,%d,%d,%d",
++            presentFramesSinceReset, Device.dwWidth, Device.dwHeight, windowWidth, windowHeight, drawableWidth, drawableHeight,
++            SDL_GetWindowFlags(m_window), viewport[0], viewport[1], viewport[2], viewport[3],
++            int(scissorEnabled), scissor[0], scissor[1], scissor[2], scissor[3]);
++
++        if (RImplementation.Target && CurrentBackBuffer < RImplementation.Target->rt_Base.size())
++        {
++            const auto& base = RImplementation.Target->rt_Base[CurrentBackBuffer];
++            if (base && glIsTexture(base->pRT))
++            {
++                GLint previousTexture = 0;
++                GLint textureWidth = 0;
++                GLint textureHeight = 0;
++                glGetIntegerv(GL_TEXTURE_BINDING_2D, &previousTexture);
++                glBindTexture(GL_TEXTURE_2D, base->pRT);
++                glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, &textureWidth);
++                glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_HEIGHT, &textureHeight);
++                glBindTexture(GL_TEXTURE_2D, previousTexture);
++                Msg("* DISPLAY_DIAG base=%ux%u texture=%dx%d target=%ux%u",
++                    base->dwWidth, base->dwHeight, textureWidth, textureHeight,
++                    RImplementation.Target->get_width(RCache), RImplementation.Target->get_height(RCache));
++            }
++            else
++            {
++                Msg("! DISPLAY_DIAG base render target is not a valid texture");
++            }
++        }
++
++        const int display = SDL_GetWindowDisplayIndex(m_window);
++        SDL_Rect bounds{};
++        SDL_DisplayMode current{};
++        SDL_DisplayMode windowMode{};
++        if (display < 0 || SDL_GetDisplayBounds(display, &bounds) != 0 ||
++            SDL_GetCurrentDisplayMode(display, &current) != 0 || SDL_GetWindowDisplayMode(m_window, &windowMode) != 0)
++        {
++            Msg("! DISPLAY_DIAG cannot query display: %s", SDL_GetError());
++        }
++        else
++        {
++            Msg("* DISPLAY_DIAG display=%d bounds=%d,%d,%dx%d current=%dx%d@%d window_mode=%dx%d@%d",
++                display, bounds.x, bounds.y, bounds.w, bounds.h, current.w, current.h, current.refresh_rate,
++                windowMode.w, windowMode.h, windowMode.refresh_rate);
++        }
++        lastDrawableWidth = drawableWidth;
++        lastDrawableHeight = drawableHeight;
++        logPresentGeometry = false;
++    }
++#endif
+     glBindFramebuffer(GL_READ_FRAMEBUFFER, pFB);
+     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
+     glBlitFramebuffer(
+         0, 0, Device.dwWidth, Device.dwHeight,
++#if defined(XR_PLATFORM_APPLE)
++        0, 0, drawableWidth, drawableHeight,
++#else
+         0, 0, Device.dwWidth, Device.dwHeight,
++#endif
+         GL_COLOR_BUFFER_BIT, GL_NEAREST);
+ #endif
+ 

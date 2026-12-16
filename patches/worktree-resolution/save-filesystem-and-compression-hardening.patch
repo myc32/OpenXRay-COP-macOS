@@ -1,0 +1,257 @@
+diff --git a/src/xrGame/alife_storage_manager.cpp b/src/xrGame/alife_storage_manager.cpp
+--- a/src/xrGame/alife_storage_manager.cpp
++++ b/src/xrGame/alife_storage_manager.cpp
+@@ -20,10 +20,145 @@
+ #include "saved_game_wrapper.h"
+ #include "xrEngine/IGame_Persistent.h"
+ #include "autosave_manager.h"
++#if defined(XR_PLATFORM_APPLE)
++#include <iconv.h>
++#endif
+ 
+ using namespace ALife;
+ 
++
++
+ extern string_path g_last_saved_game;
++
++static bool is_valid_utf8(pcstr input)
++{
++    if (!input)
++        return false;
++
++    const unsigned char* current = reinterpret_cast<const unsigned char*>(input);
++    while (*current)
++    {
++        if (*current < 0x80)
++        {
++            ++current;
++            continue;
++        }
++
++        u32 length;
++        if (*current >= 0xc2 && *current <= 0xdf)
++            length = 2;
++        else if (*current >= 0xe0 && *current <= 0xef)
++            length = 3;
++        else if (*current >= 0xf0 && *current <= 0xf4)
++            length = 4;
++        else
++            return false;
++
++        for (u32 i = 1; i < length; ++i)
++            if (!(current[i] >= 0x80 && current[i] <= 0xbf))
++                return false;
++
++        current += length;
++    }
++    return true;
++}
++
++// Convert legacy Cyrillic save names to UTF-8 on macOS.
++static bool convert_save_name_to_utf8(pcstr input, xr_string& output)
++{
++#if defined(XR_PLATFORM_APPLE)
++    if (!input)
++        return false;
++
++    if (is_valid_utf8(input))
++    {
++        output = input;
++        return true;
++    }
++
++    iconv_t converter = iconv_open("UTF-8", "CP1251");
++    if (converter == (iconv_t)-1)
++        return false;
++
++    const size_t input_size = xr_strlen(input);
++    output.assign(input_size * 2 + 1, '\0');
++
++    char* input_ptr = const_cast<char*>(input);
++    size_t input_left = input_size;
++    char* output_ptr = &output[0];
++    size_t output_left = output.size() - 1;
++
++    const size_t result = iconv(
++        converter, &input_ptr, &input_left, &output_ptr, &output_left);
++
++    iconv_close(converter);
++
++    if (result == (size_t)-1 || input_left != 0)
++    {
++        output.clear();
++        return false;
++    }
++
++    output.resize(static_cast<size_t>(output_ptr - output.data()));
++    return true;
++#else
++    output = input ? input : "";
++    return true;
++#endif
++}
++
++// Keep save filenames portable across platforms.
++static void sanitize_save_name(char* name)
++{
++    char* src = name;
++    char* dst = name;
++
++    while (*src)
++    {
++        unsigned char c = static_cast<unsigned char>(*src++);
++
++        // Preserve UTF-8 bytes and normal filename characters.
++        // Replace only control characters and characters forbidden in paths.
++        bool forbidden = c < 32 || c == 127 ||
++            c == '<' || c == '>' || c == ':' ||
++            c == '"' || c == '/' || c == '\\' ||
++            c == '|' || c == '?' || c == '*';
++
++        *dst++ = forbidden ? '_' : static_cast<char>(c);
++    }
++
++    // Remove trailing spaces and dots, which are problematic on Windows.
++    while (dst > name && (dst[-1] == ' ' || dst[-1] == '.'))
++        --dst;
++
++    *dst = '\0';
++}
++
++// Keep save filenames portable across platforms.
++
++
++bool CALifeStorageManager::normalize_save_name(pcstr input, xr_string& output, size_t max_length)
++{
++    if (!convert_save_name_to_utf8(input, output))
++        return false;
++
++    if (output.size() > max_length)
++    {
++        size_t truncate_at = max_length;
++        if (is_valid_utf8(output.c_str()))
++        {
++            while (truncate_at > 0 &&
++                (static_cast<unsigned char>(output[truncate_at]) & 0xc0) == 0x80)
++                --truncate_at;
++        }
++        output.resize(truncate_at);
++    }
++
++    if (!output.empty())
++        sanitize_save_name(&output[0]);
++
++    return true;
++}
+ 
+ CALifeStorageManager::~CALifeStorageManager() {}
+ void CALifeStorageManager::save(LPCSTR save_name_no_check, bool update_name)
+@@ -35,8 +170,16 @@
+     LPCSTR game_saves_path = FS.get_path("$game_saves$")->m_Path;
+ 
+     string_path save_name;
+-    strncpy_s(save_name, sizeof(save_name), save_name_no_check,
+-        sizeof(save_name) - 5 - xr_strlen(gameSaveExtension) - xr_strlen(game_saves_path));
++    const size_t max_name_length =
++        sizeof(save_name) - 5 - xr_strlen(gameSaveExtension) - xr_strlen(game_saves_path);
++    xr_string normalized_save_name;
++    if (!normalize_save_name(save_name_no_check, normalized_save_name, max_name_length))
++    {
++        Msg("! Cannot convert save name from CP1251 to UTF-8");
++        return;
++    }
++
++    xr_strcpy(save_name, normalized_save_name.c_str());
+ 
+     xr_strcpy(g_last_saved_game, save_name);
+ 
+@@ -75,12 +218,32 @@
+         source_count = stream.tell();
+         void* source_data = stream.pointer();
+         dest_count = rtc_csize(source_count);
++        if (!dest_count)
++        {
++            Msg("! Cannot compress savegame: invalid size");
++            xr_strcpy(m_save_name, saveBackup);
++            return;
++        }
+         dest_data = xr_malloc(dest_count);
+         dest_count = rtc_compress(dest_data, dest_count, source_data, source_count);
+     }
+ 
++    if (!dest_count)
++    {
++        Msg("! Cannot compress savegame");
++        xr_free(dest_data);
++        xr_strcpy(m_save_name, saveBackup);
++        return;
++    }
++
+     string_path temp;
+     FS.update_path(temp, "$game_saves$", m_save_name);
++
++    Msg("[SAVE DEBUG] Input name: '%s'", save_name_no_check);
++    Msg("[SAVE DEBUG] Processed name: '%s'", save_name);
++    Msg("[SAVE DEBUG] Final filename: '%s'", temp);
++    Msg("[SAVE DEBUG] Saves path: '%s'", game_saves_path);
++
+     IWriter* writer = FS.w_open(temp);
+     if (!writer || !writer->valid())
+     {
+@@ -181,6 +344,7 @@
+     string_path save_name;
+     strncpy_s(save_name, sizeof(save_name), save_name_no_check,
+         sizeof(save_name) - 5 - xr_strlen(gameSaveExtension) - xr_strlen(game_saves_path));
++    sanitize_save_name(save_name);
+ 
+     CTimer timer;
+     timer.Start();
+@@ -214,13 +378,35 @@
+     }
+ 
+     constexpr pcstr mismatch = "Saved game version mismatch or saved game is corrupted";
+-    const bool gameSaveIsValid = CSavedGameWrapper::valid_saved_game(*stream);
++    const bool gameSaveIsValid = stream->length() >= 3 * sizeof(u32) &&
++        CSavedGameWrapper::valid_saved_game(*stream);
+     VERIFY3(gameSaveIsValid, mismatch, file_name);
+ 
+     if (!gameSaveIsValid)
+     {
+         Msg("! %s [%s]", mismatch, file_name);
+ 
++        FS.r_close(stream);
++        xr_strcpy(m_save_name, saveBackup);
++        return false;
++    }
++
++    const u32 source_count = stream->r_u32();
++    if (!source_count)
++    {
++        Msg("! Saved game '%s' has an invalid decompressed size", file_name);
++        FS.r_close(stream);
++        xr_strcpy(m_save_name, saveBackup);
++        return false;
++    }
++    void* source_data = xr_malloc(source_count);
++    const size_t decoded_size = rtc_decompress(
++        source_data, source_count, stream->pointer(), stream->length() - 3 * sizeof(u32));
++    FS.r_close(stream);
++    if (decoded_size != source_count)
++    {
++        Msg("! Cannot decompress saved game '%s'", file_name);
++        xr_free(source_data);
+         xr_strcpy(m_save_name, saveBackup);
+         return false;
+     }
+@@ -234,10 +420,6 @@
+     unload();
+     reload(m_section);
+ 
+-    const u32 source_count = stream->r_u32();
+-    void* source_data = xr_malloc(source_count);
+-    rtc_decompress(source_data, source_count, stream->pointer(), stream->length() - 3 * sizeof(u32));
+-    FS.r_close(stream);
+     load(source_data, source_count, file_name);
+     xr_free(source_data);
+ 

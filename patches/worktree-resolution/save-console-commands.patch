@@ -1,0 +1,39 @@
+diff --git a/src/xrGame/console_commands.cpp b/src/xrGame/console_commands.cpp
+--- a/src/xrGame/console_commands.cpp
++++ b/src/xrGame/console_commands.cpp
+@@ -661,7 +661,7 @@
+ #endif
+         if (!xr_strlen(S))
+         {
+-            strconcat(sizeof(S), S, Core.UserName, " - ", "quicksave");
++            strconcat(sizeof(S), S, "Abdul_Musaev", " - ", "quicksave");
+             NET_Packet net_packet;
+             net_packet.w_begin(M_SAVE_GAME);
+             net_packet.w_stringZ(S);
+@@ -692,8 +692,24 @@
+         STRCONCAT(save_name, StringTable().translate("st_game_saved").c_str(), ": ", S);
+         _s->wnd()->TextItemControl()->SetText(save_name);
+ 
+-        xr_strcat(S, ".dds");
+-        FS.update_path(S1, "$game_saves$", S);
++        pcstr gameSaveExtension = SAVE_EXTENSION;
++        if (ShadowOfChernobylMode || ClearSkyMode)
++            gameSaveExtension = SAVE_EXTENSION_LEGACY;
++
++        string_path screenshot_name;
++        const size_t max_name_length =
++            sizeof(screenshot_name) - 5 - xr_strlen(gameSaveExtension) -
++            xr_strlen(FS.get_path("$game_saves$")->m_Path);
++        xr_string normalized_save_name;
++        if (!CALifeStorageManager::normalize_save_name(S, normalized_save_name, max_name_length))
++        {
++            Msg("! Cannot convert save screenshot name to UTF-8");
++            return;
++        }
++
++        xr_strcpy(screenshot_name, normalized_save_name.c_str());
++        xr_strcat(screenshot_name, ".dds");
++        FS.update_path(S1, "$game_saves$", screenshot_name);
+ 
+ #ifdef DEBUG
+         timer.Start();

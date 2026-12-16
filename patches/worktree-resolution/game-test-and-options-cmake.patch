@@ -1,0 +1,43 @@
+diff --git a/src/xrGame/CMakeLists.txt b/src/xrGame/CMakeLists.txt
+--- a/src/xrGame/CMakeLists.txt
++++ b/src/xrGame/CMakeLists.txt
+@@ -1,4 +1,28 @@
+ add_library(xrGame)
++
++if (XRAY_BUILD_EXPLOSION_TESTS)
++    add_executable(explosion_recovery_test tests/explosion_recovery_test.cpp)
++    target_include_directories(explosion_recovery_test PRIVATE
++        "${XRAY_SOURCE_DIR}/src"
++        "${XRAY_SOURCE_DIR}/Externals"
++        "${XRAY_SOURCE_DIR}/Externals/imgui"
++    )
++    target_link_libraries(explosion_recovery_test PRIVATE xrCore xrAPI)
++    add_test(NAME explosion_recovery COMMAND explosion_recovery_test)
++    if (APPLE AND XRAY_MACOS_PORTABLE)
++        set_tests_properties(explosion_recovery PROPERTIES ENVIRONMENT
++            "DYLD_LIBRARY_PATH=$<TARGET_FILE_DIR:xrCore>:$<TARGET_FILE_DIR:SDL2::SDL2>:$<TARGET_FILE_DIR:SDL3::SDL3>:$<TARGET_FILE_DIR:JPEG::JPEG>"
++        )
++    endif()
++endif()
++
++if (XRAY_DISABLE_DIAGNOSTIC_UI)
++    target_compile_definitions(xrGame PRIVATE XRAY_DISABLE_DIAGNOSTIC_UI)
++endif()
++
++if (XRAY_COP_CUSTOM_WEAPON_HUD)
++    target_compile_definitions(xrGame PRIVATE XRAY_COP_CUSTOM_WEAPON_HUD)
++endif()
+ 
+ target_sources(xrGame PRIVATE
+     abstract_location_selector.h
+@@ -2497,6 +2521,10 @@
+     xrNetServer
+ )
+ 
++if(APPLE)
++    target_link_libraries(xrGame PRIVATE iconv)
++endif()
++
+ target_compile_definitions(xrGame
+     PUBLIC
+     DECLARE_SPECIALIZATION

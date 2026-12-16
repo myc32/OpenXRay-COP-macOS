@@ -1,0 +1,312 @@
+diff --git a/src/xrCore/LocatorAPI.cpp b/src/xrCore/LocatorAPI.cpp
+--- a/src/xrCore/LocatorAPI.cpp
++++ b/src/xrCore/LocatorAPI.cpp
+@@ -29,6 +29,43 @@
+ const u32 BIG_FILE_READER_WINDOW_SIZE = 1024 * 1024;
+ 
+ xr_unique_ptr<CLocatorAPI> xr_FS;
++
++#if defined(XR_PLATFORM_APPLE) && defined(XRAY_MACOS_PORTABLE)
++static bool is_user_data_alias(pcstr alias)
++{
++    return xr_strcmp(alias, "$app_data_root$") == 0 || xr_strcmp(alias, "$logs$") == 0 ||
++        xr_strcmp(alias, "$game_saves$") == 0 || xr_strcmp(alias, "$screenshots$") == 0;
++}
++
++static void validate_user_data_path(pcstr alias, const FS_Path& path)
++{
++    string_path nativePath;
++    CHECK_OR_EXIT(xr_strcpy(nativePath, path.m_Path) == 0,
++        make_string("UserData path for %s is too long", alias));
++    convert_path_separators(nativePath);
++    CHECK_OR_EXIT(nativePath[0] == '/', make_string("UserData path for %s is not absolute: %s", alias, nativePath));
++
++    xr_string existingPath(nativePath);
++    struct stat info{};
++    while (stat(existingPath.c_str(), &info) != 0)
++    {
++        CHECK_OR_EXIT(errno == ENOENT,
++            make_string("Cannot inspect UserData path for %s: %s: %s", alias, existingPath.c_str(), strerror(errno)));
++        while (existingPath.size() > 1 && existingPath.back() == '/')
++            existingPath.pop_back();
++        const auto separator = existingPath.find_last_of('/');
++        CHECK_OR_EXIT(separator != xr_string::npos, make_string("Invalid UserData path for %s: %s", alias, nativePath));
++        existingPath.resize(separator == 0 ? 1 : separator);
++    }
++
++    CHECK_OR_EXIT(S_ISDIR(info.st_mode),
++        make_string("UserData path for %s is not a directory: %s", alias, existingPath.c_str()));
++    CHECK_OR_EXIT(access(existingPath.c_str(), W_OK | X_OK) == 0,
++        make_string("UserData path for %s is not writable: %s: %s", alias, existingPath.c_str(), strerror(errno)));
++    if (existingPath != nativePath && existingPath + "/" != nativePath)
++        Msg("* UserData directory %s does not exist yet; checked writable ancestor %s", nativePath, existingPath.c_str());
++}
++#endif
+ 
+ #ifdef _EDITOR
+ static constexpr pcstr FSLTX = "fs.ltx"
+@@ -199,8 +236,14 @@
+ {
+     ZoneScoped;
+ 
++#if defined(XR_PLATFORM_APPLE) && defined(XRAY_MACOS_PORTABLE)
++    string_path temp_file_name;
++    CHECK_OR_EXIT(xr_strcpy(temp_file_name, sizeof temp_file_name, name) == 0,
++        make_string("VFS path is too long: %s", name));
++#else
+     string256 temp_file_name;
+     xr_strcpy(temp_file_name, sizeof temp_file_name, name);
++#endif
+     xr_fs_strlwr(temp_file_name);
+ 
+     restore_path_separators(temp_file_name);
+@@ -465,8 +508,10 @@
+ 
+         string_path full;
+         strconcat(full, fs_entry_point, header.name);
+-        Register(full, A.vfs_idx, header.crc, header.ptr, header.size_real, header.size_compr, A.modif);
+-    }
++        Register(full, A.vfs_idx, header.crc, header.ptr,
++                 header.size_real, header.size_compr, A.modif);
++    }
++
+     hdr->close();
+ } //-V773
+ 
+@@ -687,9 +732,16 @@
+     ZoneScoped;
+ 
+     string_path scanPath = { 0 };
++#if defined(XR_PLATFORM_APPLE) && defined(XRAY_MACOS_PORTABLE)
++    CHECK_OR_EXIT(xr_strlen(path) + sizeof(".xrignore") <= sizeof(scanPath),
++        make_string("VFS directory path is too long: %s", path));
++#endif
+     xr_strcpy(scanPath, sizeof scanPath, path);
+     xr_strcat(scanPath, ".xrignore");
+     struct stat buffer;
++#if defined(XR_PLATFORM_APPLE) && defined(XRAY_MACOS_PORTABLE)
++    convert_path_separators(scanPath);
++#endif
+     if (!stat(scanPath, &buffer))
+         return true;
+     xr_strcpy(scanPath, sizeof scanPath, path);
+@@ -723,13 +775,38 @@
+ 
+     intptr_t handle = static_cast<intptr_t>(entries.size()) - 1;
+ #elif defined(XR_PLATFORM_POSIX)
++#if defined(XR_PLATFORM_APPLE) && defined(XRAY_MACOS_PORTABLE)
++    glob_t globbuf{};
++#else
+     glob_t globbuf;
++#endif
+ 
+     globbuf.gl_offs = 256;
++#if defined(XR_PLATFORM_APPLE) && defined(XRAY_MACOS_PORTABLE)
++    xr_string literalPattern;
++    const size_t pathLength = xr_strlen(scanPath) - 1;
++    for (size_t i = 0; i < pathLength; ++i)
++    {
++        const char ch = scanPath[i];
++        if (ch == '*' || ch == '?' || ch == '[' || ch == ']' || ch == '\\')
++            literalPattern += '\\';
++        literalPattern += ch;
++    }
++    literalPattern += '*';
++    int result = glob(literalPattern.c_str(), GLOB_NOSORT, NULL, &globbuf);
++#else
+     int result = glob(scanPath, GLOB_NOSORT, NULL, &globbuf);
++#endif
+ 
+     if(0 != result)
++    {
++#if defined(XR_PLATFORM_APPLE) && defined(XRAY_MACOS_PORTABLE)
++        if (result != GLOB_NOMATCH)
++            Msg("! Cannot scan VFS directory %s: glob error %d", path, result);
++        globfree(&globbuf);
++#endif
+         return false;
++    }
+ 
+     intptr_t handle = globbuf.gl_pathc - 1;
+ #else
+@@ -763,9 +840,22 @@
+         }
+         restore_path_separators(findData.name);
+ #elif defined(XR_PLATFORM_POSIX)
++#if defined(XR_PLATFORM_APPLE) && defined(XRAY_MACOS_PORTABLE)
++        CHECK_OR_EXIT(xr_strlen(globbuf.gl_pathv[handle - done]) < sizeof(findData.name),
++            make_string("VFS entry path is too long: %s", globbuf.gl_pathv[handle - done]));
++#endif
+         xr_strcpy(findData.name, globbuf.gl_pathv[handle - done]);
+         struct stat fi;
++#if defined(XR_PLATFORM_APPLE) && defined(XRAY_MACOS_PORTABLE)
++        if (stat(findData.name, &fi) != 0)
++        {
++            Msg("! Cannot inspect VFS entry %s: %s", findData.name, strerror(errno));
++            --done;
++            continue;
++        }
++#else
+         stat(findData.name, &fi);
++#endif
+         findData.size = fi.st_size;
+ #   ifdef XR_PLATFORM_APPLE
+         findData.time_access = fi.st_atimespec.tv_sec;
+@@ -887,6 +977,9 @@
+             getcwd(full_current_directory, sizeof full_current_directory);
+         else
+         {
++#if defined(XR_PLATFORM_APPLE) && defined(XRAY_MACOS_PORTABLE)
++            CHECK_OR_EXIT(false, "Portable mode requires a filesystem configuration with a valid directory");
++#else
+             char* pref_path;
+             if (strstr(Core.Params, "-shoc") || strstr(Core.Params, "-soc"))
+                 pref_path = SDL_GetPrefPath("GSC Game World", "S.T.A.L.K.E.R. - Shadow of Chernobyl");
+@@ -939,6 +1032,7 @@
+ 
+             SDL_strlcpy(full_current_directory, pref_path, sizeof full_current_directory);
+             SDL_free(pref_path);
++#endif
+         }
+     }
+ #else
+@@ -985,7 +1079,11 @@
+     return result;
+ }
+ 
+-void CLocatorAPI::_initialize(u32 flags, pcstr target_folder, pcstr fs_name)
++void CLocatorAPI::_initialize(u32 flags, pcstr target_folder, pcstr fs_name
++#if defined(XR_PLATFORM_APPLE) && defined(XRAY_MACOS_PORTABLE)
++    , pcstr app_data_path
++#endif
++)
+ {
+     ZoneScoped;
+ 
+@@ -1063,7 +1161,30 @@
+ 
+             auto p_it = m_paths.find(root);
+ 
++#if defined(XR_PLATFORM_APPLE) && defined(XRAY_MACOS_PORTABLE)
++            if (app_data_path && xr_strcmp(id, "$app_data_root$") != 0 &&
++                root[0] == '$' && root[xr_strlen(root) - 1] == '$')
++                CHECK_OR_EXIT(p_it != m_paths.end(), make_string("Filesystem alias %s is not defined before %s", root, id));
++
++            FS_Path* P;
++            if (app_data_path && xr_strcmp(id, "$app_data_root$") == 0)
++            {
++                CHECK_OR_EXIT(xr_strlen(app_data_path) + 1 < sizeof(string1024),
++                    "Application data path is too long");
++                P = xr_new<FS_Path>(app_data_path, "", lp_def, lp_capt, fl);
++            }
++            else
++            {
++                pcstr resolvedRoot = p_it != m_paths.end() ? p_it->second->m_Path : root;
++                CHECK_OR_EXIT(xr_strlen(resolvedRoot) + (lp_add ? xr_strlen(lp_add) : 0) + 2 <= sizeof(string_path),
++                    make_string("Filesystem path for %s is too long", id));
++                P = xr_new<FS_Path>(resolvedRoot, lp_add, lp_def, lp_capt, fl);
++            }
++            if (is_user_data_alias(id))
++                validate_user_data_path(id, *P);
++#else
+             FS_Path* P = xr_new<FS_Path>(p_it != m_paths.end() ? p_it->second->m_Path : root, lp_add, lp_def, lp_capt, fl);
++#endif
+             bNoRecurse = !(fl & FS_Path::flRecurse);
+             Recurse(P->m_Path);
+             auto I = m_paths.emplace(xr_strdup(id), P);
+@@ -1076,7 +1197,13 @@
+                 "Please reinstall the game or fix the problem manually.");
+         }
+         r_close(pFSltx);
++#if defined(XR_PLATFORM_APPLE) && defined(XRAY_MACOS_PORTABLE)
++        const pcstr requiredAliases[] = { "$app_data_root$", "$logs$", "$game_saves$", "$screenshots$" };
++        for (pcstr alias : requiredAliases)
++            CHECK_OR_EXIT(path_exist(alias), make_string("Missing %s in filesystem configuration", alias));
++#else
+         R_ASSERT(path_exist("$app_data_root$"));
++#endif
+     };
+ 
+     const size_t M2 = Memory.mem_usage();
+@@ -1086,21 +1213,32 @@
+ 
+     Msg("Init FileSystem %f sec", t.GetElapsed_sec());
+     //-----------------------------------------------------------
++#if !defined(XR_PLATFORM_APPLE) || !defined(XRAY_MACOS_PORTABLE)
+     if (strstr(Core.Params, "-overlaypath"))
+     {
+         string1024 c_newAppPathRoot;
+         sscanf(strstr(Core.Params, "-overlaypath ") + 13, "%[^ ] ", c_newAppPathRoot);
+-        FS_Path* pLogsPath = get_path("$logs$");
+         FS_Path* pAppdataPath = get_path("$app_data_root$");
+ 
+-        if (pLogsPath)
+-            pLogsPath->_set_root(c_newAppPathRoot);
+         if (pAppdataPath)
+         {
++            const xr_string oldAppdataPath = pAppdataPath->m_Path;
++            for (const auto& entry : m_paths)
++            {
++                FS_Path* path = entry.second;
++                if (path == pAppdataPath || !path->m_Root ||
++                    xr_strcmp(path->m_Root, oldAppdataPath.c_str()) != 0)
++                    continue;
++
++                path->_set_root(c_newAppPathRoot);
++            }
++
+             pAppdataPath->_set_root(c_newAppPathRoot);
++            pAppdataPath->_set("");
+             rescan_path(pAppdataPath->m_Path, pAppdataPath->m_Flags.is(FS_Path::flRecurse));
+         }
+     }
++#endif
+ 
+     rec_files.clear();
+     //-----------------------------------------------------------
+@@ -1474,9 +1612,8 @@
+     }
+ 
+     // Compressed
+-    u8* dest = xr_alloc<u8>(desc.size_real);
+-    rtc_decompress(dest, desc.size_real, ptr + ptr_offs, desc.size_compressed);
+-    R = xr_new<CTempReader>(dest, desc.size_real, 0);
++    u8* dest = desc.size_real ? xr_alloc<u8>(desc.size_real) : nullptr;
++    const size_t decoded_size = rtc_decompress(dest, desc.size_real, ptr + ptr_offs, desc.size_compressed);
+ #if defined(XR_PLATFORM_WINDOWS)
+     UnmapViewOfFile(ptr);
+ #elif defined(XR_PLATFORM_POSIX)
+@@ -1488,6 +1625,15 @@
+ #ifdef FS_DEBUG
+     unregister_file_mapping(ptr, sz);
+ #endif // DEBUG
++
++    if (!desc.size_real || decoded_size != desc.size_real)
++    {
++        Msg("! Failed to decompress archive file: %s", temp);
++        xr_free(dest);
++        R = nullptr;
++        return;
++    }
++    R = xr_new<CTempReader>(dest, desc.size_real, 0);
+ }
+ 
+ void CLocatorAPI::file_from_archive(CStreamReader*& R, pcstr fname, const file& desc)
+@@ -1646,7 +1792,7 @@
+         copy_file_to_build(R, source_name);
+ #endif // DEBUG
+ 
+-    if (m_Flags.test(flDumpFileActivity))
++    if (R && m_Flags.test(flDumpFileActivity))
+         _register_open_file(R, fname);
+ 
+     return (R);
+@@ -1971,8 +2117,6 @@
+     file desc;
+     desc.name = full_path;
+     files_it I = m_files.lower_bound(desc);
+-    if (I == m_files.end())
+-        return;
+ 
+     size_t base_len = xr_strlen(full_path);
+     for (; I != m_files.end();)

@@ -1,0 +1,414 @@
+diff --git a/src/xrEngine/Stats.cpp b/src/xrEngine/Stats.cpp
+--- a/src/xrEngine/Stats.cpp
++++ b/src/xrEngine/Stats.cpp
+@@ -13,9 +13,294 @@
+ #include "xrCore/cdecl_cast.hpp"
+ #include "PerformanceAlert.hpp"
+ #include "xrCore/Threading/TaskManager.hpp"
++#include "xrCore/log.h"
++#include <algorithm>
++#include <array>
++#include <atomic>
++#include <cmath>
++#include <functional>
++#include <limits>
++#include <thread>
+ 
+ int g_ErrorLineCount = 15;
+ Flags32 g_stats_flags = {};
++
++namespace PerformanceMetrics
++{
++namespace
++{
++struct AtomicPathCounters
++{
++    std::atomic<std::uint64_t> attempts{};
++    std::atomic<std::uint64_t> failures{};
++    std::atomic<std::uint64_t> elapsed_nanoseconds{};
++};
++
++std::array<AtomicPathCounters, static_cast<std::size_t>(EPathStage::Count)> path_counters;
++
++struct ActiveScopeSlot
++{
++    std::atomic<std::uint64_t> thread_id{};
++    std::atomic<std::uint32_t> object_id{};
++    std::atomic<std::uint32_t> depth{};
++};
++
++struct AtomicPathDiagnosticCounters
++{
++    std::array<std::atomic<std::uint64_t>, static_cast<std::size_t>(EDetailPathFailureReason::Count)> detail_failures{};
++    std::atomic<std::uint64_t> overlapping_path_searches{};
++    std::atomic<std::uint64_t> path_searches_during_mask_scope{};
++    std::atomic<std::uint64_t> mask_scopes_during_path_search{};
++    std::atomic<std::uint64_t> overlapping_mask_scopes{};
++    std::atomic<std::uint64_t> nested_mask_scopes{};
++    std::atomic<std::uint64_t> scope_tracking_overflow{};
++};
++
++constexpr std::size_t active_scope_capacity = 32;
++constexpr std::uint64_t reserved_thread_id = std::numeric_limits<std::uint64_t>::max();
++std::array<ActiveScopeSlot, active_scope_capacity> active_path_searches;
++std::array<ActiveScopeSlot, active_scope_capacity> active_mask_scopes;
++constexpr std::size_t logged_path_diagnostic_capacity = 4096;
++std::array<std::atomic<std::uint64_t>, logged_path_diagnostic_capacity> logged_path_diagnostics;
++AtomicPathDiagnosticCounters path_diagnostic_counters;
++std::atomic<bool> reported_path_search_overlap{};
++std::atomic<bool> reported_path_mask_overlap{};
++std::atomic<bool> reported_mask_scope_overlap{};
++std::atomic<bool> reported_nested_mask_scope{};
++
++std::uint64_t CurrentThreadId()
++{
++    auto id = static_cast<std::uint64_t>(std::hash<std::thread::id>{}(std::this_thread::get_id()));
++    return id == 0 || id == reserved_thread_id ? 1 : id;
++}
++
++struct ActiveScopeInfo
++{
++    std::uint64_t thread_id{};
++    std::uint32_t object_id{};
++};
++
++template <std::size_t Size>
++ActiveScopeInfo FindScope(const std::array<ActiveScopeSlot, Size>& scopes, std::uint64_t thread_id)
++{
++    for (const ActiveScopeSlot& scope : scopes)
++    {
++        const auto active_thread = scope.thread_id.load(std::memory_order_acquire);
++        if (active_thread != 0 && active_thread != reserved_thread_id && active_thread != thread_id &&
++            scope.depth.load(std::memory_order_acquire) != 0)
++        {
++            return {active_thread, scope.object_id.load(std::memory_order_relaxed)};
++        }
++    }
++
++    return {};
++}
++
++template <std::size_t Size>
++bool HasScope(const std::array<ActiveScopeSlot, Size>& scopes, std::uint64_t thread_id)
++{
++    for (const ActiveScopeSlot& scope : scopes)
++        if (scope.thread_id.load(std::memory_order_acquire) == thread_id &&
++            scope.depth.load(std::memory_order_acquire) != 0)
++            return true;
++
++    return false;
++}
++
++template <std::size_t Size>
++void EnterScope(std::array<ActiveScopeSlot, Size>& scopes, std::uint64_t thread_id, std::uint32_t object_id)
++{
++    for (ActiveScopeSlot& scope : scopes)
++    {
++        auto active_thread = scope.thread_id.load(std::memory_order_acquire);
++        if (active_thread == thread_id)
++        {
++            scope.object_id.store(object_id, std::memory_order_relaxed);
++            scope.depth.fetch_add(1, std::memory_order_relaxed);
++            return;
++        }
++
++        if (active_thread == 0 && scope.thread_id.compare_exchange_strong(
++                active_thread, reserved_thread_id, std::memory_order_acq_rel))
++        {
++            scope.object_id.store(object_id, std::memory_order_relaxed);
++            scope.depth.store(1, std::memory_order_relaxed);
++            scope.thread_id.store(thread_id, std::memory_order_release);
++            return;
++        }
++    }
++
++    path_diagnostic_counters.scope_tracking_overflow.fetch_add(1, std::memory_order_relaxed);
++}
++
++template <std::size_t Size>
++void LeaveScope(std::array<ActiveScopeSlot, Size>& scopes, std::uint64_t thread_id)
++{
++    for (ActiveScopeSlot& scope : scopes)
++    {
++        if (scope.thread_id.load(std::memory_order_acquire) != thread_id)
++            continue;
++
++        if (scope.depth.fetch_sub(1, std::memory_order_acq_rel) == 1)
++        {
++            scope.object_id.store(0, std::memory_order_relaxed);
++            scope.thread_id.store(0, std::memory_order_release);
++        }
++        return;
++    }
++}
++
++void ReportOverlap(std::atomic<std::uint64_t>& counter, std::atomic<bool>& reported, const char* overlap_type,
++    std::uint64_t current_thread, std::uint32_t current_object, ActiveScopeInfo other)
++{
++    counter.fetch_add(1, std::memory_order_relaxed);
++    if (!reported.exchange(true, std::memory_order_relaxed))
++    {
++        Msg("[NAV_CONCURRENCY] overlap=%s thread=%llu object=%u other_thread=%llu other_object=%u", overlap_type,
++            static_cast<unsigned long long>(current_thread), current_object,
++            static_cast<unsigned long long>(other.thread_id), other.object_id);
++    }
++}
++
++SPathCounters TakeCounters(AtomicPathCounters& counters)
++{
++    return {
++        counters.attempts.exchange(0, std::memory_order_relaxed),
++        counters.failures.exchange(0, std::memory_order_relaxed),
++        counters.elapsed_nanoseconds.exchange(0, std::memory_order_relaxed)
++    };
++}
++}
++
++void RecordPathAttempt(EPathStage stage, std::uint64_t elapsed_nanoseconds, bool failed)
++{
++    const auto index = static_cast<std::size_t>(stage);
++    VERIFY(index < path_counters.size());
++    auto& counters = path_counters[index];
++    counters.attempts.fetch_add(1, std::memory_order_relaxed);
++    counters.failures.fetch_add(failed ? 1 : 0, std::memory_order_relaxed);
++    counters.elapsed_nanoseconds.fetch_add(elapsed_nanoseconds, std::memory_order_relaxed);
++}
++
++SPathSnapshot TakePathSnapshot()
++{
++    return {
++        TakeCounters(path_counters[static_cast<std::size_t>(EPathStage::Game)]),
++        TakeCounters(path_counters[static_cast<std::size_t>(EPathStage::Level)]),
++        TakeCounters(path_counters[static_cast<std::size_t>(EPathStage::Detail)])
++    };
++}
++
++void RecordDetailPathFailure(EDetailPathFailureReason reason)
++{
++    const auto index = static_cast<std::size_t>(reason);
++    VERIFY(index < path_diagnostic_counters.detail_failures.size());
++    path_diagnostic_counters.detail_failures[index].fetch_add(1, std::memory_order_relaxed);
++}
++
++bool ClaimPathDiagnostic(std::uint32_t object_id, std::uint64_t category)
++{
++    const std::uint64_t key = (static_cast<std::uint64_t>(object_id) << 16) | category;
++    const std::size_t start = static_cast<std::size_t>(key % logged_path_diagnostics.size());
++    for (std::size_t offset = 0; offset < logged_path_diagnostics.size(); ++offset)
++    {
++        auto& slot = logged_path_diagnostics[(start + offset) % logged_path_diagnostics.size()];
++        auto existing = slot.load(std::memory_order_relaxed);
++        if (existing == key)
++            return false;
++        if (existing == 0)
++        {
++            if (slot.compare_exchange_strong(existing, key, std::memory_order_relaxed))
++                return true;
++            if (existing == key)
++                return false;
++        }
++    }
++
++    return false;
++}
++
++bool ShouldLogDetailPathFailure(std::uint32_t object_id, EDetailPathFailureReason reason)
++{
++    return ClaimPathDiagnostic(object_id, 0x100u + static_cast<std::uint8_t>(reason));
++}
++
++bool ShouldLogPathBuild(std::uint32_t object_id)
++{
++    return ClaimPathDiagnostic(object_id, 0x200u);
++}
++
++bool ShouldLogMovementState(std::uint32_t object_id)
++{
++    return ClaimPathDiagnostic(object_id, 0x300u);
++}
++
++void BeginLevelPathSearch(std::uint32_t object_id)
++{
++    const auto thread_id = CurrentThreadId();
++    if (const auto other = FindScope(active_path_searches, thread_id); other.thread_id)
++        ReportOverlap(path_diagnostic_counters.overlapping_path_searches, reported_path_search_overlap,
++            "path_search", thread_id, object_id, other);
++
++    if (const auto other = FindScope(active_mask_scopes, thread_id); other.thread_id)
++        ReportOverlap(path_diagnostic_counters.path_searches_during_mask_scope, reported_path_mask_overlap,
++            "path_search_during_mask_scope", thread_id, object_id, other);
++
++    EnterScope(active_path_searches, thread_id, object_id);
++}
++
++void EndLevelPathSearch()
++{
++    LeaveScope(active_path_searches, CurrentThreadId());
++}
++
++void BeginRestrictionMaskScope(std::uint32_t object_id)
++{
++    const auto thread_id = CurrentThreadId();
++    if (HasScope(active_mask_scopes, thread_id))
++    {
++        path_diagnostic_counters.nested_mask_scopes.fetch_add(1, std::memory_order_relaxed);
++        if (!reported_nested_mask_scope.exchange(true, std::memory_order_relaxed))
++            Msg("[NAV_CONCURRENCY] nested_restriction_mask_scope thread=%llu object=%u",
++                static_cast<unsigned long long>(thread_id), object_id);
++    }
++
++    if (const auto other = FindScope(active_mask_scopes, thread_id); other.thread_id)
++        ReportOverlap(path_diagnostic_counters.overlapping_mask_scopes, reported_mask_scope_overlap,
++            "restriction_mask_scopes", thread_id, object_id, other);
++
++    if (const auto other = FindScope(active_path_searches, thread_id); other.thread_id)
++        ReportOverlap(path_diagnostic_counters.mask_scopes_during_path_search, reported_path_mask_overlap,
++            "mask_scope_during_path_search", thread_id, object_id, other);
++
++    EnterScope(active_mask_scopes, thread_id, object_id);
++}
++
++void EndRestrictionMaskScope()
++{
++    LeaveScope(active_mask_scopes, CurrentThreadId());
++}
++
++SPathDiagnosticSnapshot TakePathDiagnosticSnapshot()
++{
++    SPathDiagnosticSnapshot result;
++    for (std::size_t i = 0; i < result.detail_failures.size(); ++i)
++        result.detail_failures[i] =
++            path_diagnostic_counters.detail_failures[i].exchange(0, std::memory_order_relaxed);
++    result.overlapping_path_searches =
++        path_diagnostic_counters.overlapping_path_searches.exchange(0, std::memory_order_relaxed);
++    result.path_searches_during_mask_scope =
++        path_diagnostic_counters.path_searches_during_mask_scope.exchange(0, std::memory_order_relaxed);
++    result.mask_scopes_during_path_search =
++        path_diagnostic_counters.mask_scopes_during_path_search.exchange(0, std::memory_order_relaxed);
++    result.overlapping_mask_scopes =
++        path_diagnostic_counters.overlapping_mask_scopes.exchange(0, std::memory_order_relaxed);
++    result.nested_mask_scopes = path_diagnostic_counters.nested_mask_scopes.exchange(0, std::memory_order_relaxed);
++    result.scope_tracking_overflow =
++        path_diagnostic_counters.scope_tracking_overflow.exchange(0, std::memory_order_relaxed);
++    return result;
++}
++}
+ 
+ ENGINE_API CStatTimer gTestTimer0;
+ ENGINE_API CStatTimer gTestTimer1;
+@@ -176,7 +461,11 @@
+ 
+ void CStats::OnDeviceCreate()
+ {
++#ifdef XRAY_DISABLE_DIAGNOSTIC_UI
++    g_bDisableRedText = true;
++#else
+     g_bDisableRedText = !!strstr(Core.Params, "-xclsx");
++#endif
+ 
+     if (!GEnv.isDedicatedServer)
+     {
+@@ -223,6 +512,8 @@
+ 
+ void CStats::OnRender()
+ {
++    ReportPerformanceMetrics();
++
+ // XXX: move to xrSound
+ #ifdef DEBUG
+     if (g_stats_flags.is(st_sound))
+@@ -265,3 +556,94 @@
+     }
+ #endif
+ }
++
++void CStats::ReportPerformanceMetrics()
++{
++    const u32 now = Device.TimerAsync();
++    if (!performanceStarted)
++    {
++        performanceStarted = true;
++        performanceWindowStart = now;
++        performanceLogCount = GetLogMessageCount();
++    }
++
++    const float frame_time_ms = Device.fTimeDeltaReal * 1000.f;
++    if (std::isfinite(frame_time_ms) && frame_time_ms > 0.f)
++        frameTimeSamples.push_back(frame_time_ms);
++
++    const u32 interval_ms = now - performanceWindowStart;
++    if (interval_ms < 10000)
++        return;
++
++    float current_fps = 0.f;
++    float average_fps = 0.f;
++    float one_percent_low_fps = 0.f;
++    const float latest_frame_time_ms = frameTimeSamples.empty() ? 0.f : frameTimeSamples.back();
++    if (latest_frame_time_ms > 0.f)
++        current_fps = 1000.f / latest_frame_time_ms;
++
++    double total_frame_time_ms = 0.0;
++    for (const float sample : frameTimeSamples)
++        total_frame_time_ms += sample;
++    if (total_frame_time_ms > 0.0)
++        average_fps = static_cast<float>(1000.0 * frameTimeSamples.size() / total_frame_time_ms);
++
++    if (!frameTimeSamples.empty())
++    {
++        auto slowest_frames = frameTimeSamples;
++        std::sort(slowest_frames.begin(), slowest_frames.end(), [](float lhs, float rhs) { return lhs > rhs; });
++        const std::size_t slow_frame_count = (slowest_frames.size() + 99) / 100;
++        double slow_fps_total = 0.0;
++        for (std::size_t i = 0; i < slow_frame_count; ++i)
++            slow_fps_total += 1000.0 / slowest_frames[i];
++        one_percent_low_fps = static_cast<float>(slow_fps_total / slow_frame_count);
++    }
++
++    const auto path = PerformanceMetrics::TakePathSnapshot();
++    const std::uint64_t log_messages = GetLogMessageCount() - performanceLogCount;
++    const auto to_ms = [](std::uint64_t nanoseconds) { return static_cast<double>(nanoseconds) / 1000000.0; };
++    Msg("[PERF] interval=%ums current_fps=%.1f avg_fps=%.1f one_percent_low_fps=%.1f frame_ms=%.2f "
++        "game_path_ms=%.3f game_path_attempts=%llu game_path_failures=%llu "
++        "level_path_ms=%.3f level_path_attempts=%llu level_path_failures=%llu "
++        "detail_path_ms=%.3f detail_path_attempts=%llu detail_path_failures=%llu log_messages=%llu",
++        interval_ms, current_fps, average_fps, one_percent_low_fps, latest_frame_time_ms,
++        to_ms(path.game.elapsed_nanoseconds), static_cast<unsigned long long>(path.game.attempts),
++        static_cast<unsigned long long>(path.game.failures), to_ms(path.level.elapsed_nanoseconds),
++        static_cast<unsigned long long>(path.level.attempts), static_cast<unsigned long long>(path.level.failures),
++        to_ms(path.detail.elapsed_nanoseconds), static_cast<unsigned long long>(path.detail.attempts),
++        static_cast<unsigned long long>(path.detail.failures), static_cast<unsigned long long>(log_messages));
++
++    const auto diagnostics = PerformanceMetrics::TakePathDiagnosticSnapshot();
++    Msg("[PATH_DIAG] interval=%ums detail_invalid_input=%llu detail_invalid_path=%llu "
++        "init_no_params=%llu keypoint_no_progress=%llu keypoint_dest_invisible=%llu "
++        "fallback_no_velocity=%llu fallback_invalid_vertex=%llu fallback_invalid_path=%llu "
++        "fallback_restricted_vertex=%llu circle_failure=%llu tangent_failure=%llu "
++        "trajectory_failure=%llu smooth_candidates_exhausted=%llu path_validation=%llu "
++        "overlapping_path_searches=%llu search_during_mask_scope=%llu mask_scope_during_search=%llu "
++        "overlapping_mask_scopes=%llu nested_mask_scopes=%llu scope_tracking_overflow=%llu",
++        interval_ms,
++        static_cast<unsigned long long>(diagnostics.detail_failures[0]),
++        static_cast<unsigned long long>(diagnostics.detail_failures[1]),
++        static_cast<unsigned long long>(diagnostics.detail_failures[2]),
++        static_cast<unsigned long long>(diagnostics.detail_failures[3]),
++        static_cast<unsigned long long>(diagnostics.detail_failures[4]),
++        static_cast<unsigned long long>(diagnostics.detail_failures[5]),
++        static_cast<unsigned long long>(diagnostics.detail_failures[6]),
++        static_cast<unsigned long long>(diagnostics.detail_failures[7]),
++        static_cast<unsigned long long>(diagnostics.detail_failures[8]),
++        static_cast<unsigned long long>(diagnostics.detail_failures[9]),
++        static_cast<unsigned long long>(diagnostics.detail_failures[10]),
++        static_cast<unsigned long long>(diagnostics.detail_failures[11]),
++        static_cast<unsigned long long>(diagnostics.detail_failures[12]),
++        static_cast<unsigned long long>(diagnostics.detail_failures[13]),
++        static_cast<unsigned long long>(diagnostics.overlapping_path_searches),
++        static_cast<unsigned long long>(diagnostics.path_searches_during_mask_scope),
++        static_cast<unsigned long long>(diagnostics.mask_scopes_during_path_search),
++        static_cast<unsigned long long>(diagnostics.overlapping_mask_scopes),
++        static_cast<unsigned long long>(diagnostics.nested_mask_scopes),
++        static_cast<unsigned long long>(diagnostics.scope_tracking_overflow));
++
++    performanceWindowStart = now;
++    performanceLogCount = GetLogMessageCount();
++    frameTimeSamples.clear();
++}

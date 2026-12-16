@@ -1,0 +1,14 @@
+diff --git a/src/xrEngine/editor_base.cpp b/src/xrEngine/editor_base.cpp
+--- a/src/xrEngine/editor_base.cpp
++++ b/src/xrEngine/editor_base.cpp
+@@ -164,6 +164,10 @@
+ 
+ void ide::SetState(visible_state state)
+ {
++#ifdef XRAY_DISABLE_DIAGNOSTIC_UI
++    if (state != visible_state::hidden)
++        return;
++#endif
+     if (m_state == state)
+         return;
+     m_state = state;

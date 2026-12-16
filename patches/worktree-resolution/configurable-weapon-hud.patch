@@ -1,0 +1,30 @@
+diff --git a/src/xrGame/player_hud.cpp b/src/xrGame/player_hud.cpp
+--- a/src/xrGame/player_hud.cpp
++++ b/src/xrGame/player_hud.cpp
+@@ -696,6 +696,26 @@
+         m_model->UpdateTracks();
+         m_model->dcast_PKinematics()->CalculateBones_Invalidate();
+         m_model->dcast_PKinematics()->CalculateBones(TRUE);
++
++#ifdef XRAY_COP_CUSTOM_WEAPON_HUD
++        if (IsGameTypeSingle() && item0 && item0->m_parent_hud_item)
++        {
++            const CWeapon* weapon = smart_cast<CWeapon*>(item0->m_parent_hud_item);
++            const bool is_exo = m_sect_name == "actor_hud_exo";
++            const bool is_spas = item0->m_sect_name == "wpn_spas12_hud";
++            const bool is_abakan = item0->m_sect_name == "wpn_abakan_hud";
++            if (is_spas || (is_exo && (item0->m_sect_name == "wpn_winchester1300_hud" || is_abakan ||
++                (weapon && weapon->BaseSlot() == INV_SLOT_2))))
++            {
++                Fmatrix item_transform;
++                calc_transform(item0->m_attach_place_idx, item0->m_attach_offset, item_transform);
++                Fvector to_camera;
++                to_camera.sub(cam_trans.c, item_transform.c);
++                const float adjustment = is_exo && is_spas ? 0.24f : is_exo && is_abakan ? 0.20f : 0.15f;
++                m_transform.c.mad(item_transform.k, -adjustment * to_camera.magnitude());
++            }
++        }
++#endif
+     }
+ 
+     if (item0)

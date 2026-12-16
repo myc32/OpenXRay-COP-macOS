@@ -1,0 +1,55 @@
+diff --git a/Externals/LuaJIT-proj/CMakeLists.txt b/Externals/LuaJIT-proj/CMakeLists.txt
+--- a/Externals/LuaJIT-proj/CMakeLists.txt
++++ b/Externals/LuaJIT-proj/CMakeLists.txt
+@@ -15,7 +15,6 @@
+ set(ABIVER 5.1)
+ set(NODOTABIVER 51)
+ 
+-set(CMAKE_OSX_SYSROOT "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk")
+ set(LUAJIT_DIR ${XRAY_SOURCE_DIR}/Externals/LuaJIT/src CACHE PATH "Location of luajit sources")
+ 
+ option(BUILD_SHARED_LIBS "Build as shared library" ON)
+@@ -67,11 +66,21 @@
+     set(ENV{MACOSX_DEPLOYMENT_TARGET} ${CMAKE_OSX_DEPLOYMENT_TARGET})
+ endif()
+ 
+-# Clean unnecessary files in LuaJIT source directory
+-execute_process(
+-    COMMAND make clean
+-    WORKING_DIRECTORY ${LUAJIT_DIR}
+-)
++if (APPLE AND XRAY_MACOS_PORTABLE)
++    foreach(generated_header lj_bcdef.h lj_ffdef.h lj_libdef.h lj_recdef.h lj_folddef.h host/buildvm_arch.h)
++        if (EXISTS "${LUAJIT_DIR}/${generated_header}")
++            message(FATAL_ERROR
++                "LuaJIT source contains ${generated_header}; use a clean disposable source copy. "
++                "Portable configuration does not clean the source directory.")
++        endif()
++    endforeach()
++else()
++    # Clean unnecessary files in LuaJIT source directory
++    execute_process(
++        COMMAND make clean
++        WORKING_DIRECTORY ${LUAJIT_DIR}
++    )
++endif()
+ 
+ add_library(xrLuaJIT)
+ 
+@@ -560,9 +569,15 @@
+     )
+ endif()
+ 
++if (APPLE AND XRAY_MACOS_PORTABLE)
++    set(XRAY_LUAJIT_INCLUDE_DIR "${LUAJIT_DIR}")
++else()
++    set(XRAY_LUAJIT_INCLUDE_DIR "${XRAY_SOURCE_DIR}/Externals/LuaJIT/src")
++endif()
++
+ target_include_directories(xrLuaJIT
+     PUBLIC
+-    "${XRAY_SOURCE_DIR}/Externals/LuaJIT/src"
++    "${XRAY_LUAJIT_INCLUDE_DIR}"
+ 
+     PRIVATE
+     "${CMAKE_CURRENT_BINARY_DIR}"
