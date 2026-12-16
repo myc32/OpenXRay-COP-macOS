@@ -1,0 +1,25 @@
+# Finder metadata
+.DS_Store
+**/.DS_Store
+
+# Local player data
+/UserData/**
+!/UserData/.gitkeep
+
+# Keep the runnable package out of Git history; use a reviewed Release asset.
+/OpenXRay Call of Pripyat.app/
+/bin/
+/lib/
+/game/
+
+# Local build and release artifacts
+/build/
+/build-*/
+/dist/
+*.zip
+*.dSYM/
+
+# Logs and crash reports
+*.log
+*.crash
+*.ips
